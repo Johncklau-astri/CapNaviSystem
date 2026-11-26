@@ -42,8 +42,21 @@ def test_persistent_wrapped_error_proposes_bounded_nudge():
             10.0 + i * 0.05, 170.0, persistence, dt=0.05
         )
     assert error == pytest.approx(40.0)
-    assert correction == pytest.approx(0.5)
+    assert correction == pytest.approx(1.0)
     assert status == "proposed"
+
+
+def test_internal_correction_starts_at_10_degrees_after_point_three_seconds():
+    persistence = MotorYawPersistence(0.29, 9.99)
+    below = diagnose(10.0, 9.9, persistence, reference=(1010.0, 0.0, -1.0))
+    assert below[2:] == (0.0, "below_threshold", None)
+    waiting = diagnose(10.0, 10.0, MotorYawPersistence(0.28, 9.99),
+                       reference=(1010.0, 0.0, -1.0))
+    assert waiting[2] == 0.0
+    assert waiting[3] == "waiting"
+    at_threshold = diagnose(10.0, 10.0, persistence, reference=(1010.0, 0.0, -1.0))
+    assert at_threshold[2] == pytest.approx(-0.2)
+    assert at_threshold[3] == "proposed"
 
 
 def test_rejects_stale_or_unaligned_reference():
@@ -71,7 +84,7 @@ def test_below_snap_threshold_retains_rate_limited_correction():
         reference=(1010.0, 0.0, -1.0),
     )
     assert status == "proposed"
-    assert correction == pytest.approx(-0.1)
+    assert correction == pytest.approx(-0.2)
 
 
 def test_snap_requires_valid_sample_and_motor_reference():
@@ -87,28 +100,28 @@ def test_snap_requires_valid_sample_and_motor_reference():
 
 
 def test_short_gap_preserves_only_observed_waiting_time():
-    persistence = MotorYawPersistence(0.5, 10.0)
+    persistence = MotorYawPersistence(0.1, 10.0)
     _, _, correction, status, persistence = diagnose(10.5, 170.0, persistence, dt=0.5)
     assert (correction, status) == (0.0, "invalid_sample")
-    assert persistence.observed_seconds == pytest.approx(0.5)
+    assert persistence.observed_seconds == pytest.approx(0.1)
 
-    for i in range(1, 11):
+    for i in range(1, 5):
         _, _, correction, status, persistence = diagnose(
             10.5 + i * 0.05, 170.0, persistence, dt=0.05
         )
-        if i < 10:
+        if i < 4:
             assert (correction, status) == (0.0, "waiting")
     assert status == "proposed"
-    assert correction == pytest.approx(0.5)
+    assert correction == pytest.approx(1.0)
 
 
 def test_gap_limit_and_invalid_conditions_reset_persistence():
-    persistence = MotorYawPersistence(0.5, 10.0)
+    persistence = MotorYawPersistence(0.1, 10.0)
     at_limit = diagnose(11.0, 170.0, persistence, dt=1.0)
     assert at_limit[3:] == ("invalid_sample", persistence)
     resumed = diagnose(11.01, 170.0, at_limit[4], dt=0.01)
     assert resumed[3] == "waiting"
-    assert resumed[4].observed_seconds == pytest.approx(0.51)
+    assert resumed[4].observed_seconds == pytest.approx(0.11)
     assert diagnose(11.01, 170.0, persistence, dt=1.01)[3:] == (
         "invalid_sample", None
     )
@@ -129,7 +142,7 @@ def test_armed_correction_resumes_only_with_valid_reference_and_error():
 
     resumed = diagnose(10.81, 170.0, gap[4])
     assert resumed[3] == "proposed"
-    assert resumed[2] == pytest.approx(0.1)
+    assert resumed[2] == pytest.approx(0.2)
     assert diagnose(10.81, 170.0, gap[4], computer_time=1012.0)[3:] == (
         "unaligned_or_stale", None
     )
@@ -141,7 +154,7 @@ def test_negative_error_proposes_negative_nudge():
         11.0, -100.0, MotorYawPersistence(1.0, 10.99)
     )
     assert error == pytest.approx(-50.0)
-    assert correction == pytest.approx(-0.1)
+    assert correction == pytest.approx(-0.2)
     assert status == "proposed"
 
 
@@ -151,7 +164,7 @@ def test_historical_sample_accepted_if_latest_reference_is_fresh():
         1011.99, 170.0, MotorYawPersistence(1.0, 9.99),
     )
     assert result[0] == pytest.approx(0.02)
-    assert result[2] == pytest.approx(0.1)
+    assert result[2] == pytest.approx(0.2)
     assert result[3] == "proposed"
 
 
@@ -232,7 +245,7 @@ def test_persistent_motor_error_changes_filter_but_stale_reference_does_not():
     assert status == "proposed"
     filter.apply_yaw_correction(delta)
     yaw = quaternion_to_euler_from_array(filter.q)[2]
-    assert yaw == pytest.approx(-100.5)
+    assert yaw == pytest.approx(-101.0)
 
     _, _, delta, status, _ = diagnose(
         11.01, yaw, persistence, computer_time=1013.0

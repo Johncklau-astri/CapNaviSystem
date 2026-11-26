@@ -123,11 +123,11 @@ MOTOR_POSITION_RECOVERY_MAX_RATE_DPS = 3.0
 MOTOR_POSITION_RECOVERY_DURATION_SECONDS = 20.0
 MOTOR_OPPOSITE_DIRECTION_ERROR_THRESHOLD_DEG = 20.0
 MOTOR_OPPOSITE_DIRECTION_HOLD_SECONDS = 0.5
-MOTOR_DIAGNOSTIC_ERROR_THRESHOLD_DEG = 30.0
+MOTOR_DIAGNOSTIC_ERROR_THRESHOLD_DEG = 8.0
 MOTOR_DIAGNOSTIC_SNAP_THRESHOLD_DEG = 60.0
-MOTOR_DIAGNOSTIC_PERSISTENCE_SECONDS = 1.0
+MOTOR_DIAGNOSTIC_PERSISTENCE_SECONDS = 0.5
 MOTOR_DIAGNOSTIC_MAX_SAMPLE_GAP_SECONDS = 1.0
-MOTOR_DIAGNOSTIC_CORRECTION_RATE_DPS = 10.0
+MOTOR_DIAGNOSTIC_CORRECTION_RATE_DPS = 20.0
 MOTOR_INTERNAL_CORRECTION_ENABLED = True
 motor_reference_cache = None
 
@@ -2277,6 +2277,8 @@ def _read_telemetry_samples(filepath, processor):
     with open(filepath, 'r') as input_file:
         hex_string = ''.join(input_file.read().split())
     data = bytes.fromhex(hex_string)
+    if len(data) < 244:
+        raise ValueError(f"Incomplete telemetry file: {filepath}")
     data = data[6:131] + data[131 + 8:244]
 
     samples = []
@@ -2288,46 +2290,62 @@ def _read_telemetry_samples(filepath, processor):
 
 
 def _telemetry_file_snapshot(processor):
-    """Return existing telemetry names and the greatest packet timestamp."""
-    files = [
+    """Return existing capture names and the greatest packet timestamp."""
+    telemetry_files = [
         path for path in Path(DATA_DIRECTORY).glob('imgInfo_*.txt')
         if path.is_file()
     ]
-    file_names = {path.name for path in files}
+    file_names = {path.name for path in telemetry_files}
+    file_names.update(
+        path.name for path in Path(DATA_DIRECTORY).glob('image_*.jpg')
+        if path.is_file()
+    )
     latest_timestamp = -1.0
-    for path in files:
+    for path in telemetry_files:
         try:
             samples = _read_telemetry_samples(path, processor)
-        except (OSError, ValueError):
+        except (OSError, ValueError) as exc:
+            print(f"[calibration] cannot read existing telemetry {path.name}: {exc}")
             continue
         if samples:
             latest_timestamp = max(latest_timestamp, max(samples))
     return file_names, latest_timestamp
 
 
-def _find_newest_sensor_timestamp(processor, previous_names, previous_timestamp, timeout,
-                                  expected_new_files=2):
-    """Find the final fresh packet in the newest file created during a trial."""
+def _find_newest_sensor_timestamp(processor, previous_names, previous_timestamp, timeout):
+    """Match fresh telemetry to the two images, preferring the second image."""
     deadline = time.monotonic() + timeout
+    first_image_result = None
     while time.monotonic() < deadline:
-        new_files = [
-            path for path in Path(DATA_DIRECTORY).glob('imgInfo_*.txt')
+        images = [
+            path for path in Path(DATA_DIRECTORY).glob('image_*.jpg')
             if path.is_file() and path.name not in previous_names
+            and re.match(r'image_\d+_', path.name)
         ]
-        new_files.sort(key=lambda path: processor.extract_file_number(path.name))
-        if len(new_files) >= expected_new_files:
-            newest_file = new_files[-1]
-            try:
-                samples = [
-                    timestamp for timestamp in _read_telemetry_samples(newest_file, processor)
-                    if timestamp > previous_timestamp
-                ]
-            except (OSError, ValueError):
-                samples = []
-            if samples:
-                return newest_file, samples[-1]
+        images.sort(key=lambda path: int(path.name.split('_')[1]))
+        first_image_result = None
+        if (
+            len(images) == 2
+            and int(images[1].name.split('_')[1]) == int(images[0].name.split('_')[1]) + 1
+        ):
+            for image_number, image in enumerate(images, start=1):
+                telemetry_file = image.with_name('imgInfo_' + image.name[len('image_'):-4] + '.txt')
+                if telemetry_file.name in previous_names or not telemetry_file.is_file():
+                    continue
+                try:
+                    samples = [
+                        timestamp for timestamp in _read_telemetry_samples(telemetry_file, processor)
+                        if timestamp > previous_timestamp
+                    ]
+                except (OSError, ValueError):
+                    continue
+                if samples:
+                    result = telemetry_file, max(samples), image_number
+                    if image_number == 2:
+                        return result
+                    first_image_result = result
         time.sleep(0.02)
-    return None, None
+    return first_image_result if first_image_result is not None else (None, None, None)
 
 
 def _read_serial_line(connection):
@@ -2376,9 +2394,10 @@ def run_time_calibration(trials=20, output_file=CALIBRATION_OUTPUT_FILE,
                          baudrate=CALIBRATION_SERIAL_BAUDRATE,
                          timeout=CALIBRATION_FILE_WAIT_TIMEOUT,
                          warmup_trials=1, max_missing_sidecar_retries=8):
-    """Estimate capsule-to-computer clock offset using the second image.
+    """Estimate capsule-to-computer clock offset using matched image telemetry.
 
-    A capture without its telemetry sidecar is discarded and retried.
+    Prefer the second image; use the first if its matching sidecar is the only
+    one available. Discard captures without an unambiguous fresh sidecar.
     """
     processor = DataProcessor()
     print(
@@ -2418,6 +2437,7 @@ def run_time_calibration(trials=20, output_file=CALIBRATION_OUTPUT_FILE,
                 connection.write(b'at+photo+\r')
 
                 image_start_count = 0
+                first_image_start_time = None
                 second_image_start_time = None
                 image_start_deadline = time.monotonic() + timeout
                 print(
@@ -2437,14 +2457,15 @@ def run_time_calibration(trials=20, output_file=CALIBRATION_OUTPUT_FILE,
                     print(f"[calibration] serial received: {line!r}", flush=True)
                     if '+++Image-Start' in line:
                         image_start_count += 1
-                        if image_start_count == 2:
+                        if image_start_count == 1:
+                            first_image_start_time = received_time
+                        elif image_start_count == 2:
                             second_image_start_time = received_time
 
                 second_image_end_time = _wait_for_serial_text(connection, 'ImgCt2', timeout)
-                telemetry_file, capsule_timestamp = _find_newest_sensor_timestamp(
+                telemetry_file, capsule_timestamp, image_number = _find_newest_sensor_timestamp(
                     processor, previous_names, previous_timestamp,
                     min(timeout, CALIBRATION_SIDECAR_GRACE_TIMEOUT),
-                    expected_new_files=2,
                 )
                 if telemetry_file is not None:
                     break
@@ -2453,23 +2474,28 @@ def run_time_calibration(trials=20, output_file=CALIBRATION_OUTPUT_FILE,
                 discarded_capture_count += 1
                 if missing_sidecar_retries > max_missing_sidecar_retries:
                     raise TimeoutError(
-                        f"No fresh telemetry packet found after {missing_sidecar_retries} "
+                        f"No unambiguous fresh image/telemetry pair found after {missing_sidecar_retries} "
                         f"recaptures for calibration trial {sequence_number}"
                     )
                 print(
-                    f"Calibration capture missing telemetry sidecar; recapturing "
+                    f"Calibration capture has missing or ambiguous image/telemetry files; recapturing "
                     f"trial {sequence_number} ({missing_sidecar_retries}/"
                     f"{max_missing_sidecar_retries})"
                 )
 
-            offset = capsule_timestamp - second_image_start_time
+            image_start_time = (
+                first_image_start_time if image_number == 1 else second_image_start_time
+            )
+            offset = capsule_timestamp - image_start_time
             record = {
                 'trial': sequence_number,
                 'discarded_capture_retries': missing_sidecar_retries,
                 'command_sent_computer_time': command_time,
+                'first_image_start_computer_time': first_image_start_time,
                 'second_image_start_computer_time': second_image_start_time,
                 'second_image_end_computer_time': second_image_end_time,
                 'telemetry_file': str(telemetry_file),
+                'telemetry_image_number': image_number,
                 'previous_sensor_timestamp': previous_timestamp,
                 'capsule_timestamp': capsule_timestamp,
                 'offset_seconds': offset,
@@ -2479,13 +2505,14 @@ def run_time_calibration(trials=20, output_file=CALIBRATION_OUTPUT_FILE,
             if sequence_number <= warmup_trials:
                 print(
                     f"Calibration warm-up {sequence_number}/{warmup_trials}: "
-                    f"offset={offset:.6f}s, file={telemetry_file.name} (excluded)"
+                    f"offset={offset:.6f}s, image={image_number}, "
+                    f"file={telemetry_file.name} (excluded)"
                 )
             else:
                 offsets.append(offset)
                 print(
                     f"Calibration trial {sequence_number - warmup_trials}/{trials}: "
-                    f"offset={offset:.6f}s, file={telemetry_file.name}"
+                    f"offset={offset:.6f}s, image={image_number}, file={telemetry_file.name}"
                 )
 
         result = {
@@ -2496,7 +2523,7 @@ def run_time_calibration(trials=20, output_file=CALIBRATION_OUTPUT_FILE,
             'warmup_trials': warmup_trials,
             'serial_port': serial_port,
             'baudrate': baudrate,
-            'ignored_first_image': True,
+            'ignored_first_image': all(record['telemetry_image_number'] == 2 for record in trial_records),
             'discarded_capture_count': discarded_capture_count,
             'trials': trial_records,
         }

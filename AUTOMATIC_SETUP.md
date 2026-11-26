@@ -269,6 +269,11 @@ The capsule-orientation output is saved to:
 C:\Users\johncklau\Desktop\CapNaviSystem\capsule_orientation_startup.log
 ```
 
+Clock calibration prefers the second image's telemetry. If only the first
+image has a fresh sidecar, it can use that image's start time instead, provided
+both captured images can be matched unambiguously. Captures without a usable
+sidecar are retried; calibration fails rather than guessing an offset.
+
 For diagnosing unexpected angle transitions, capsule orientation also writes
 one row per processed sample to:
 
@@ -341,12 +346,12 @@ diagnostic CSV records `motor_position_recovery_active` and
 Internal motor-yaw correction is enabled by default. It matches each
 clock-calibrated capsule sample to the nearest recorded motor
 sample, provided the motor logger is still fresh and the matched sample is
-within 0.15 seconds. A wrapped filter-yaw error of at least 30 degrees observed for
-at least one second applies a nudge of up to 10 degrees per second to Madgwick's
+within 0.15 seconds. A wrapped filter-yaw error of at least 10 degrees observed for
+at least 0.3 seconds applies a nudge of up to 20 degrees per second to Madgwick's
 internal yaw while preserving roll and pitch. If the absolute wrapped internal
 yaw error reaches 60 degrees, an emergency correction immediately sets both
 Madgwick yaw states to the matched motor yaw, including near a half-turn; it
-does not wait for the one-second timer or obey the 10-degree-per-second limit.
+does not wait for the 0.3-second timer or obey the 20-degree-per-second limit.
 This can override a genuinely different physical capsule yaw. The existing
 output smoothing and guards still apply after the internal snap, so published
 yaw need not jump to the motor yaw immediately. Sample gaps of up to one second
@@ -538,8 +543,17 @@ this end-of-inspection manifest to the shared export directory:
 R:\Release_Internal_V1A\export\inspection_complete.json
 ```
 
-The manifest is written atomically after all queued capture exports finish and
-contains:
+Pressing Ctrl+C in the motor controller also requests this manifest after
+attempting the emergency-stop commands. The controller continues to wait for
+the motor power restart as before. The request is sent even if a stop command
+fails; check the motor terminal and physically verify the system is safe.
+AprilTag localization must be running to process the request and write the
+manifest.
+
+The manifest is written atomically after queued capture exports finish. AprilTag
+localization then stops, and late position responses are discarded rather than
+exported after the manifest. The marker does not itself stop the other modules.
+The manifest contains:
 
 ```json
 {

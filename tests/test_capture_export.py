@@ -332,6 +332,117 @@ def test_normal_export_dispatch_uses_pose_filter(tmp_path, capsys):
     assert 'CAPTURE TIMING' not in output
 
 
+def test_inspection_complete_waits_for_pending_exports(tmp_path):
+    module = load_module()
+    request = tmp_path / 'request'
+    request.touch()
+    module.INSPECTION_COMPLETE_REQUEST_FILE = request
+    module.INSPECTION_COMPLETE_MANIFEST = tmp_path / 'inspection_complete.json'
+    module.capture_export_pending = 1
+
+    assert not module.export_inspection_complete_manifest()
+    assert not module.INSPECTION_COMPLETE_MANIFEST.exists()
+    assert not module.stop_event.is_set()
+
+    module.capture_export_pending = 0
+    module.capture_position_response_queue.put(({}, {}))
+    assert not module.export_inspection_complete_manifest()
+    assert not module.INSPECTION_COMPLETE_MANIFEST.exists()
+    assert not module.stop_event.is_set()
+
+
+def test_manifest_write_failure_does_not_stop_export(tmp_path, monkeypatch, capsys):
+    module = load_module()
+    request = tmp_path / 'request'
+    request.touch()
+    module.INSPECTION_COMPLETE_REQUEST_FILE = request
+    module.INSPECTION_COMPLETE_MANIFEST = tmp_path / 'inspection_complete.json'
+
+    def fail_replace(source, destination):
+        raise OSError('disk unavailable')
+
+    monkeypatch.setattr(module.os, 'replace', fail_replace)
+    assert not module.export_inspection_complete_manifest()
+    assert request.exists()
+    assert not module.stop_event.is_set()
+    assert 'disk unavailable' in capsys.readouterr().out
+
+
+def test_manifest_stops_even_if_request_cannot_be_removed(tmp_path, monkeypatch, capsys):
+    module = load_module()
+    request = tmp_path / 'request'
+    request.touch()
+    module.INSPECTION_COMPLETE_REQUEST_FILE = request
+    module.INSPECTION_COMPLETE_MANIFEST = tmp_path / 'inspection_complete.json'
+    unlink = type(request).unlink
+
+    def fail_request_unlink(path, *args, **kwargs):
+        if path == request:
+            raise OSError('request locked')
+        return unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(type(request), 'unlink', fail_request_unlink)
+    assert module.export_inspection_complete_manifest()
+    assert module.INSPECTION_COMPLETE_MANIFEST.is_file()
+    assert module.stop_event.is_set()
+    assert 'request locked' in capsys.readouterr().out
+
+
+def test_bt_loop_stops_and_discards_late_responses_after_manifest(
+    tmp_path, monkeypatch, capsys
+):
+    module = load_module()
+    request = tmp_path / 'request'
+    request.touch()
+    manifest = tmp_path / 'inspection_complete.json'
+    module.INSPECTION_COMPLETE_REQUEST_FILE = request
+    module.INSPECTION_COMPLETE_MANIFEST = manifest
+
+    class DummyThread:
+        def __init__(self, *args, **kwargs):
+            self.daemon = False
+
+        def start(self):
+            pass
+
+        def join(self, timeout=None):
+            pass
+
+    class DummyObserver(DummyThread):
+        def schedule(self, *args, **kwargs):
+            pass
+
+        def stop(self):
+            pass
+
+    replace = module.os.replace
+
+    def replace_and_deliver_late_response(source, destination):
+        replace(source, destination)
+        module.capture_position_response_queue.put(
+            ({'capture_id': 'late'}, {'estX': 0, 'estY': 0, 'estZ': 0})
+        )
+
+    def unexpected_export(*args, **kwargs):
+        pytest.fail('A late capture was exported after the completion marker')
+
+    monkeypatch.setattr(module.threading, 'Thread', DummyThread)
+    monkeypatch.setattr(module, 'Observer', DummyObserver)
+    monkeypatch.setattr(module, 'serial_port', None)
+    monkeypatch.setattr(module, 'prime_latest_capture_event', lambda: None)
+    monkeypatch.setattr(module, 'get_latest_bt_data', lambda: None)
+    monkeypatch.setattr(module, 'export_capture_bundle', unexpected_export)
+    monkeypatch.setattr(module.os, 'replace', replace_and_deliver_late_response)
+
+    module.run_bt_only_loop(types.SimpleNamespace(display_export=False, export_fps=None))
+
+    assert json.loads(manifest.read_text(encoding='utf-8'))['event'] == 'inspection_complete'
+    assert not request.exists()
+    assert module.stop_event.is_set()
+    assert module.capture_position_response_queue.empty()
+    assert 'discarded 1 unexported position responses' in capsys.readouterr().out
+
+
 def test_export_output_aligns_positions_and_preserves_every_filename(tmp_path, capsys):
     module = load_module()
     capsys.readouterr()

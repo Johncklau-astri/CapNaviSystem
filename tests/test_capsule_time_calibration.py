@@ -1,4 +1,5 @@
 import importlib.util
+import struct
 import sys
 import types
 
@@ -39,27 +40,71 @@ def test_newest_sensor_timestamp_ignores_stale_packets(tmp_path, monkeypatch):
     old_file.write_text('old')
     first_new_file.write_text('first')
     new_file.write_text('new')
+    (tmp_path / 'image_00002_0x20240719.jpg').touch()
+    (tmp_path / 'image_00003_0x20240719.jpg').touch()
 
     monkeypatch.setattr(
         module,
         '_read_telemetry_samples',
         lambda path, processor: (
-            [10.0, 10.1] if path == new_file else
+            [10.1, 10.0] if path == new_file else
             [9.5] if path == first_new_file else
             [9.0]
         ),
     )
 
-    selected_file, timestamp = module._find_newest_sensor_timestamp(
+    selected_file, timestamp, image_number = module._find_newest_sensor_timestamp(
         module.DataProcessor(),
         {'imgInfo_00001_0x20240719.txt'},
         10.05,
         timeout=0.05,
-        expected_new_files=2,
     )
 
     assert selected_file == new_file
     assert timestamp == 10.1
+    assert image_number == 2
+
+
+def test_first_image_sidecar_uses_newest_packet_despite_stale_tail(tmp_path):
+    module = load_module()
+    module.DATA_DIRECTORY = str(tmp_path)
+    for number in (6, 7):
+        (tmp_path / f'image_{number:05d}_0x20240719.jpg').touch()
+    telemetry = tmp_path / 'imgInfo_00006_0x20240719.txt'
+    timestamps = [78493, 78502, 78511, 78520, 78529, 78538, 78548, 77906, 77915, 77925]
+    packets = b''.join(struct.pack('>I', timestamp) + bytes(19) for timestamp in timestamps)
+    telemetry.write_text((bytes(6) + packets[:125] + bytes(8) + packets[125:]).hex())
+
+    selected_file, timestamp, image_number = module._find_newest_sensor_timestamp(
+        module.DataProcessor(), set(), 77.124, timeout=0.05,
+    )
+
+    assert (selected_file, timestamp, image_number) == (telemetry, 78.548, 1)
+
+
+def test_ambiguous_image_pair_does_not_use_sidecar(tmp_path, monkeypatch):
+    module = load_module()
+    module.DATA_DIRECTORY = str(tmp_path)
+    (tmp_path / 'image_00003_0x20240719.jpg').touch()
+    (tmp_path / 'image_00005_0x20240719.jpg').touch()
+    (tmp_path / 'imgInfo_00003_0x20240719.txt').touch()
+    monkeypatch.setattr(module, '_read_telemetry_samples', lambda *args: [10.0])
+
+    assert module._find_newest_sensor_timestamp(
+        module.DataProcessor(), set(), 9.0, timeout=0.05,
+    ) == (None, None, None)
+
+
+def test_single_image_cannot_be_matched_to_a_start_marker(tmp_path, monkeypatch):
+    module = load_module()
+    module.DATA_DIRECTORY = str(tmp_path)
+    (tmp_path / 'image_00003_0x20240719.jpg').touch()
+    (tmp_path / 'imgInfo_00003_0x20240719.txt').touch()
+    monkeypatch.setattr(module, '_read_telemetry_samples', lambda *args: [10.0])
+
+    assert module._find_newest_sensor_timestamp(
+        module.DataProcessor(), set(), 9.0, timeout=0.05,
+    ) == (None, None, None)
 
 
 def test_read_serial_line_uses_computer_receive_time():
@@ -110,7 +155,7 @@ def test_time_calibration_recaptures_when_telemetry_sidecar_is_missing(tmp_path,
         (100.0, '+++Image-Start'), (101.0, '+++Image-Start'),
         (200.0, '+++Image-Start'), (201.0, '+++Image-Start'),
     ])
-    telemetry_responses = iter([(None, None), (tmp_path / 'imgInfo_00004.txt', 205.0)])
+    telemetry_responses = iter([(None, None, None), (tmp_path / 'imgInfo_00004.txt', 205.0, 1)])
     telemetry_timeouts = []
 
     def find_telemetry(*args, **kwargs):
@@ -132,7 +177,9 @@ def test_time_calibration_recaptures_when_telemetry_sidecar_is_missing(tmp_path,
     assert connection.writes == [b'at+photo=p,1,2\r', b'at+photo+\r', b'at+photo+\r']
     assert result['discarded_capture_count'] == 1
     assert result['trials'][0]['discarded_capture_retries'] == 1
-    assert result['offset_seconds'] == 4.0
+    assert result['offset_seconds'] == 5.0
+    assert result['trials'][0]['telemetry_image_number'] == 1
+    assert result['ignored_first_image'] is False
     assert telemetry_timeouts == [module.CALIBRATION_SIDECAR_GRACE_TIMEOUT] * 2
 
 

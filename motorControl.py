@@ -290,7 +290,7 @@ hori_start_offset = 10
 layer_z_sep = -2
 
 rev_vert_start_offset = 15
-rev_hori_start_offset = 10
+rev_hori_start_offset = 11
 rev_movement_sequence = [
 [       0,         rev_vert_start_offset,     rev_hori_start_offset,   0                ],   # 0
 ##First Revolution
@@ -300,12 +300,20 @@ rev_movement_sequence = [
 ## Second Revolution
 [-360,0,0,0],
 ## Height lowering after second revolution
-[0,-4,0,0],
+[0,-3,0,0],
 ## Third Revolution
 [360,0,0,0],
 ## Height lowering after third revolution
-[0,-4,0,0],
+[0,-3,0,0],
 ## Fourth Revolution
+[-360,0,0,0],
+## Height lowering after fourth revolution
+[0,-2,0,0],
+## Fifth Revolution
+[360,0,0,0],
+## Height lowering after fifth revolution
+[0,-2,0,0],
+## Sixth Revolution
 [-360,0,0,0]
 
 ]
@@ -1995,6 +2003,7 @@ def main():
 
                 # Initialize motors and release brakes
                 motors_init_brakeRelease(dev, motors)
+                ## speed is 65
                 relRotarySpeed = 65
                 relRotaryAcc = 180
                 relVertSpeed = 10
@@ -2518,7 +2527,12 @@ def main():
             else:
                 print("Invalid input. Please try again.")
     except KeyboardInterrupt:
-        emergency_stop_all(dev, motors)
+        try:
+            emergency_stop_all(dev, motors, wait_for_power_restart=False)
+        finally:
+            request_inspection_complete_export()
+        if dev is not None:
+            wait_for_motor_power_restart()
     finally:
         if stop_event:
             stop_event.set()  # Ensure the reader thread is stopped
@@ -2526,7 +2540,7 @@ def main():
             thread_stop_event.set()
 
             
-def emergency_stop_all(dev, motors_list):
+def emergency_stop_all(dev, motors_list, wait_for_power_restart=True):
     """Sends Quick Stop and Switch On Disabled frames to all motors."""
     if dev is None:
         return
@@ -2567,7 +2581,11 @@ def emergency_stop_all(dev, motors_list):
     dev.send(nmtAll2Reset_frame)
     time.sleep(3)
 
-    ## print warning to cut off power to motor to clear pos memory
+    if wait_for_power_restart:
+        wait_for_motor_power_restart()
+
+
+def wait_for_motor_power_restart():
     while True:
         print("Waiting for user to restart motor power...")
         time.sleep(0.3)

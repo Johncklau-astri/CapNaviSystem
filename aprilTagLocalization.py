@@ -1521,12 +1521,16 @@ def shutdown_capture_export_executor(should_export=True):
             finally:
                 capture_position_response_queue.task_done()
     else:
+        discarded = 0
         while True:
             try:
                 capture_position_response_queue.get_nowait()
                 capture_position_response_queue.task_done()
+                discarded += 1
             except queue.Empty:
                 break
+        if discarded:
+            print(f"[CAPTURE] discarded {discarded} unexported position responses.")
     capture_export_executor.shutdown(wait=True)
     while True:
         try:
@@ -1538,9 +1542,9 @@ def shutdown_capture_export_executor(should_export=True):
 def export_inspection_complete_manifest():
     """Write the end marker after all queued capture bundles are exported."""
     if not INSPECTION_COMPLETE_REQUEST_FILE.is_file():
-        return
+        return False
     if capture_export_pending > 0 or not capture_position_response_queue.empty():
-        return
+        return False
 
     try:
         payload = {
@@ -1560,14 +1564,21 @@ def export_inspection_complete_manifest():
         with temporary_manifest.open("w", encoding="utf-8") as output_file:
             json.dump(payload, output_file, indent=2)
         os.replace(temporary_manifest, INSPECTION_COMPLETE_MANIFEST)
-        INSPECTION_COMPLETE_REQUEST_FILE.unlink()
-        print(
-            f"Inspection-complete manifest exported: "
-            f"{INSPECTION_COMPLETE_MANIFEST}",
-            flush=True,
-        )
     except OSError as exc:
         print(f"[CAPTURE] inspection-complete manifest failed: {exc}")
+        return False
+
+    stop_event.set()
+    try:
+        INSPECTION_COMPLETE_REQUEST_FILE.unlink()
+    except OSError as exc:
+        print(f"[CAPTURE] failed to remove inspection-complete request: {exc}")
+    print(
+        f"Inspection-complete manifest exported: "
+        f"{INSPECTION_COMPLETE_MANIFEST}; stopping AprilTag localization.",
+        flush=True,
+    )
+    return True
 
 def get_latest_position_estimate():
     """Get the latest position estimate (non-blocking)"""
@@ -1712,6 +1723,7 @@ def run_bt_only_loop(args):
     POSITION_UPDATE_INTERVAL = 0.03
     loop_periods = deque(maxlen=100)
     last_stats_print = 0.0
+    inspection_complete = False
     step_names = [
         'bt_fetch', 'motor_update', 'capture_scan', 'capture_queue',
         'quat_compute', 'position_update', 'export_dispatch', 'display',
@@ -1815,7 +1827,9 @@ def run_bt_only_loop(args):
             step_durations_ms['export_dispatch'] = (time.perf_counter() - step_start) * 1000.0
             if new_export is not None:
                 latest_export = new_export
-            export_inspection_complete_manifest()
+            if export_inspection_complete_manifest():
+                inspection_complete = True
+                break
 
             step_start = time.perf_counter()
             if display_export and latest_export is not None:
@@ -1865,7 +1879,7 @@ def run_bt_only_loop(args):
         if capture_observer is not None:
             capture_observer.stop()
             capture_observer.join(timeout=1.0)
-        shutdown_capture_export_executor(export_data)
+        shutdown_capture_export_executor(export_data and not inspection_complete)
         if display_export:
             cv2.destroyAllWindows()
 

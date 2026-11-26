@@ -94,3 +94,63 @@ def test_auto_nmt_flag_still_prompts_for_zeroing(startup, monkeypatch):
     device.send.assert_called_once()
     assert "automatic zeroing" in prompts[0]
     assert "Choose an option" in prompts[1]
+
+
+def test_ctrl_c_requests_completion_after_stop_commands(startup, monkeypatch, tmp_path):
+    device, _, _ = startup
+    request = tmp_path / "inspection_request"
+    monkeypatch.setattr(motorControl, "INSPECTION_COMPLETE_REQUEST_FILE", request)
+    monkeypatch.setattr("builtins.input", Mock(side_effect=KeyboardInterrupt))
+
+    def sleep_until_wait(seconds):
+        if seconds == 0.3:
+            assert request.is_file()
+            assert device.send.call_count == 2 + 3 * len(motorControl.motors) + 1
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(motorControl.time, "sleep", sleep_until_wait)
+    with pytest.raises(KeyboardInterrupt):
+        motorControl.main()
+
+    assert request.read_text(encoding="utf-8") == "inspection complete\n"
+
+
+def test_ctrl_c_requests_completion_without_can_device(startup, monkeypatch, tmp_path):
+    _, scan, _ = startup
+    scan.return_value = (False, None)
+    request = tmp_path / "inspection_request"
+    monkeypatch.setattr(motorControl, "INSPECTION_COMPLETE_REQUEST_FILE", request)
+    monkeypatch.setattr("builtins.input", Mock(side_effect=KeyboardInterrupt))
+
+    motorControl.main()
+
+    assert request.read_text(encoding="utf-8") == "inspection complete\n"
+
+
+def test_ctrl_c_requests_completion_if_stop_command_fails(startup, monkeypatch, tmp_path):
+    device, _, _ = startup
+    device.send.side_effect = [None, OSError("CAN disconnected")]
+    request = tmp_path / "inspection_request"
+    monkeypatch.setattr(motorControl, "INSPECTION_COMPLETE_REQUEST_FILE", request)
+    monkeypatch.setattr("builtins.input", Mock(side_effect=KeyboardInterrupt))
+
+    with pytest.raises(OSError, match="CAN disconnected"):
+        motorControl.main()
+
+    assert request.read_text(encoding="utf-8") == "inspection complete\n"
+
+
+def test_other_emergency_stops_do_not_request_completion(startup, monkeypatch, tmp_path):
+    device, _, _ = startup
+    request = tmp_path / "inspection_request"
+    monkeypatch.setattr(motorControl, "INSPECTION_COMPLETE_REQUEST_FILE", request)
+
+    def sleep_until_wait(seconds):
+        if seconds == 0.3:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(motorControl.time, "sleep", sleep_until_wait)
+    with pytest.raises(KeyboardInterrupt):
+        motorControl.emergency_stop_all(device, motorControl.motors)
+
+    assert not request.exists()
