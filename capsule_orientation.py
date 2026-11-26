@@ -30,6 +30,7 @@ from dataclasses import dataclass
 from scipy.spatial.transform import Rotation as R
 from watchdog.observers import Observer
 from watchdog.events import FileSystemEventHandler
+from demo_operator_bridge import report_operator_alert
 
 shutdown_event = threading.Event()  # Add this line
 observers = []  # Move this to global scope
@@ -2605,7 +2606,51 @@ def parse_args():
         action='store_true',
         help='Print telemetry file discovery, parsing, and queue diagnostics',
     )
-    return parser.parse_args()
+    parser.add_argument('--operator-gui-host')
+    parser.add_argument('--operator-gui-port', type=int)
+    parser.add_argument('--operator-gui-token')
+    args = parser.parse_args()
+    gui_arguments = (
+        args.operator_gui_host,
+        args.operator_gui_port,
+        args.operator_gui_token,
+    )
+    if any(value is not None for value in gui_arguments) and not all(
+        value is not None for value in gui_arguments
+    ):
+        parser.error(
+            '--operator-gui-host, --operator-gui-port, and '
+            '--operator-gui-token must be provided together.'
+        )
+    return args
+
+
+def run_time_calibration_for_operator(args):
+    try:
+        return run_time_calibration(
+            trials=args.calibration_trials,
+            warmup_trials=args.calibration_warmup_trials,
+            output_file=args.calibration_output,
+        )
+    except TimeoutError:
+        print("CAPSULE_CALIBRATION_FAILED", flush=True)
+        if args.operator_gui_host:
+            try:
+                report_operator_alert(
+                    args.operator_gui_host,
+                    args.operator_gui_port,
+                    args.operator_gui_token,
+                    "Capsule calibration failed",
+                    "Capsule calibration fail, Please turn off capsule power "
+                    "and then restart the demo",
+                )
+            except (OSError, RuntimeError) as alert_error:
+                print(
+                    "Could not report capsule calibration failure to the "
+                    f"operator GUI: {alert_error}",
+                    flush=True,
+                )
+        raise
 
 
 def main():
@@ -2638,11 +2683,7 @@ def main():
             )
     else:
         print("Capsule clock calibration is required before normal telemetry mode.")
-        calibration_result = run_time_calibration(
-            trials=args.calibration_trials,
-            warmup_trials=args.calibration_warmup_trials,
-            output_file=args.calibration_output,
-        )
+        calibration_result = run_time_calibration_for_operator(args)
         CAPSULE_CLOCK_OFFSET_SECONDS = float(calibration_result['offset_seconds'])
         print(
             f"Time calibration complete for this power session; "

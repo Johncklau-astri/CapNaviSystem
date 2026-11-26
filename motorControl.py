@@ -20,6 +20,12 @@ from gs_usb.constants import (
     CAN_ERR_FLAG,
     CAN_RTR_FLAG,
 )
+from demo_operator_bridge import request_operator_confirmation
+from demo_operator_bridge import (
+    MOTOR_ESTOP_REQUEST_FILE,
+    report_operator_motor_state,
+    report_operator_status,
+)
 
 CAPSULE_CALIBRATION_TRIGGER_FILE = Path(__file__).with_name(
     ".capsule_calibration_request"
@@ -31,6 +37,252 @@ MOTOR_MOTION_DEBUG_LOG = Path(__file__).with_name("motor_motion_debug_log.csv")
 motor_motion_debug_lock = threading.Lock()
 motor_motion_debug_enabled = False
 inspection_motion_direction = 0.0
+operator_estop_event = threading.Event()
+operator_estop_feedback_complete = threading.Event()
+MOTOR_FEEDBACK_MAX_AGE_SECONDS = 0.5
+MOTOR_STOP_STABILITY_SECONDS = 0.25
+MOTOR_ESTOP_FEEDBACK_TIMEOUT_SECONDS = 3.0
+HORIZONTAL_SYNC_TOLERANCE_CM = 0.5
+
+
+def confirm_demo_step(args, title, prompt, image_id):
+    """Request an automatic-demo confirmation from the GUI when configured."""
+    if args.operator_gui_host:
+        return request_operator_confirmation(
+            args.operator_gui_host,
+            args.operator_gui_port,
+            args.operator_gui_token,
+            title,
+            prompt,
+            image_id,
+        )
+    return input(prompt).strip().lower() == "y"
+
+
+def start_capsule_photo_capture():
+    photo_command = (
+        "import serial, time; "
+        "connection = serial.Serial('COM11', baudrate=800000, "
+        "timeout=1, write_timeout=1); "
+        "connection.write(b'at+photo=p,1,100000\\r'); "
+        "time.sleep(2); "
+        "connection.write(b'at+photo+\\r'); "
+        "connection.close()"
+    )
+    subprocess.run([sys.executable, "-c", photo_command], check=True)
+    print("Capsule photo capture started.", flush=True)
+
+
+def send_quick_stop_and_disable(dev, motors_list):
+    """Send the same per-motor stop and disable frames used by the q key."""
+    with can_lock:
+        for motor in motors_list:
+            quick_stop_frame = GsUsbFrame(
+                can_id=0x600 + motor.node_id,
+                data=bytes.fromhex("2B4060000B000000"),
+            )
+            try:
+                dev.send(quick_stop_frame)
+                print(
+                    f"Emergency stop: Quick Stop sent to Motor "
+                    f"{motor.node_id} ({motor.name})"
+                )
+            except Exception as exc:
+                print(f"Failed to send Quick Stop to Motor {motor.node_id}: {exc}")
+
+            disable_frame = GsUsbFrame(
+                can_id=0x600 + motor.node_id,
+                data=bytes.fromhex("2B40600006000000"),
+            )
+            try:
+                dev.send(disable_frame)
+                print(
+                    f"Reset: Motor {motor.node_id} ({motor.name}) "
+                    "set to Switch On Disabled"
+                )
+            except Exception as exc:
+                print(f"Failed to disable Motor {motor.node_id}: {exc}")
+
+
+def handle_operator_estop_request(args, dev, motors_list):
+    """Consume the GUI stop signal and send the established q-key stop frames."""
+    if not args.operator_gui_host or not MOTOR_ESTOP_REQUEST_FILE.is_file():
+        return False
+
+    try:
+        MOTOR_ESTOP_REQUEST_FILE.unlink()
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        print(f"Could not clear the GUI E-STOP request file: {exc}")
+
+    operator_estop_feedback_complete.clear()
+    operator_estop_event.set()
+    send_quick_stop_and_disable(dev, motors_list)
+    return True
+
+
+def wait_for_operator_estop_feedback():
+    if operator_estop_event.is_set() and not operator_estop_feedback_complete.wait(
+        MOTOR_ESTOP_FEEDBACK_TIMEOUT_SECONDS + 0.5
+    ):
+        print(
+            "Timed out waiting for the motor monitor to report E-STOP feedback.",
+            flush=True,
+        )
+
+
+def notify_operator_motor_state(
+    args,
+    moving,
+    movement_index,
+    movement_total,
+    stop_pending=False,
+    all_stopped=False,
+):
+    if not args.operator_gui_host:
+        return
+    try:
+        report_operator_motor_state(
+            args.operator_gui_host,
+            args.operator_gui_port,
+            args.operator_gui_token,
+            moving,
+            movement_index,
+            movement_total,
+            stop_pending,
+            all_stopped,
+        )
+    except (OSError, RuntimeError) as exc:
+        print(f"Could not update operator GUI motor status: {exc}", flush=True)
+
+
+def operator_motor_monitor(args, dev, motors_list, stop_event):
+    """Report movement and service GUI E-STOP requests during all GUI runs."""
+    last_moving = None
+    last_all_stopped = None
+    last_reported_at = 0.0
+    all_stopped_since = None
+    stop_unconfirmed = False
+
+    while not stop_event.wait(0.05):
+        moving = any(
+            motor.last_update_time is not None and not motor.is_stopped
+            for motor in motors_list
+        )
+        now = time.monotonic()
+        if has_fresh_stationary_motor_feedback(motors_list):
+            if all_stopped_since is None:
+                all_stopped_since = now
+            all_stopped = (
+                now - all_stopped_since >= MOTOR_STOP_STABILITY_SECONDS
+            )
+        else:
+            all_stopped_since = None
+            all_stopped = False
+
+        if handle_operator_estop_request(args, dev, motors_list):
+            try:
+                stop_deadline = (
+                    time.monotonic() + MOTOR_ESTOP_FEEDBACK_TIMEOUT_SECONDS
+                )
+                stop_stationary_since = None
+                while not stop_event.is_set():
+                    if has_fresh_stationary_motor_feedback(motors_list):
+                        if stop_stationary_since is None:
+                            stop_stationary_since = time.monotonic()
+                        elif (
+                            time.monotonic() - stop_stationary_since
+                            >= MOTOR_STOP_STABILITY_SECONDS
+                        ):
+                            notify_operator_motor_state(
+                                args,
+                                False,
+                                0,
+                                0,
+                                all_stopped=True,
+                            )
+                            last_moving = False
+                            last_all_stopped = True
+                            stop_unconfirmed = False
+                            break
+                    else:
+                        stop_stationary_since = None
+                    if time.monotonic() >= stop_deadline:
+                        notify_operator_motor_state(
+                            args,
+                            True,
+                            0,
+                            0,
+                            stop_pending=True,
+                            all_stopped=False,
+                        )
+                        try:
+                            report_operator_status(
+                                args.operator_gui_host,
+                                args.operator_gui_port,
+                                args.operator_gui_token,
+                                "Stop sent, but motor feedback has not confirmed "
+                                "that all motors stopped. Use the physical E-STOP "
+                                "if motion continues.",
+                            )
+                        except (OSError, RuntimeError) as exc:
+                            print(
+                                "Could not report E-STOP feedback status "
+                                f"to operator GUI: {exc}",
+                                flush=True,
+                            )
+                        stop_unconfirmed = True
+                        last_moving = True
+                        last_all_stopped = False
+                        break
+                    stop_event.wait(0.01)
+            finally:
+                operator_estop_feedback_complete.set()
+            continue
+
+        if stop_unconfirmed:
+            if all_stopped:
+                notify_operator_motor_state(
+                    args,
+                    False,
+                    0,
+                    0,
+                    all_stopped=True,
+                )
+                stop_unconfirmed = False
+                last_moving = False
+                last_all_stopped = True
+            continue
+
+        if (
+            moving != last_moving
+            or all_stopped != last_all_stopped
+            or now - last_reported_at >= 0.25
+        ):
+            notify_operator_motor_state(
+                args,
+                moving,
+                0,
+                0,
+                all_stopped=all_stopped,
+            )
+            last_moving = moving
+            last_all_stopped = all_stopped
+            last_reported_at = now
+
+
+def has_fresh_stationary_motor_feedback(motors_list, now=None):
+    if not motors_list:
+        return False
+    current_time = time.time() if now is None else now
+    return all(
+        motor.last_update_time is not None
+        and 0 <= current_time - motor.last_update_time
+        <= MOTOR_FEEDBACK_MAX_AGE_SECONDS
+        and motor.is_stopped
+        for motor in motors_list
+    )
 
 
 def start_motor_motion_debug_log():
@@ -597,6 +849,52 @@ def vert_sync_monitoring(dev, motors_list, tolerance=2000, interval=0.05, stop_e
     print("[Vert Sync] Monitoring stopped.")
 
 
+def horizontal_sync_monitoring(
+    dev,
+    motors_list,
+    tolerance_cm=HORIZONTAL_SYNC_TOLERANCE_CM,
+    interval=0.05,
+    stop_event=None,
+):
+    """Stop the motors if fresh horizontal feedback differs by over the limit."""
+    hori1 = next((motor for motor in motors_list if motor.name == "hori1"), None)
+    hori2 = next((motor for motor in motors_list if motor.name == "hori2"), None)
+    if hori1 is None or hori2 is None:
+        print("[Horizontal Sync] Error: Horizontal motors not found.")
+        return
+    if stop_event is None:
+        stop_event = threading.Event()
+
+    print(
+        "[Horizontal Sync] Background monitoring started "
+        f"(Tolerance: {tolerance_cm:.2f} cm)"
+    )
+    while not stop_event.is_set():
+        if (
+            hori1.last_update_time is not None
+            and hori2.last_update_time is not None
+            and abs(time.time() - hori1.last_update_time) < 0.5
+            and abs(time.time() - hori2.last_update_time) < 0.5
+        ):
+            diff_cm = abs(
+                hori1.current_position_real_unit
+                - hori2.current_position_real_unit
+            )
+            if diff_cm > tolerance_cm:
+                print(
+                    "\n[!!!] HORIZONTAL SYNC ERROR: "
+                    f"H1={hori1.current_position_real_unit:.3f} cm, "
+                    f"H2={hori2.current_position_real_unit:.3f} cm, "
+                    f"Diff={diff_cm:.3f} cm"
+                )
+                emergency_stop_all(dev, motors_list)
+                break
+
+        time.sleep(interval)
+
+    print("[Horizontal Sync] Monitoring stopped.")
+
+
 def scan_for_device(target_serial):
     """
     Scans for a GsUsb device with the specified serial number.
@@ -910,6 +1208,8 @@ def rotary_zeroing(dev):
     print(f"Motor {motor_id} set zeroing speed")
     time.sleep(waitTime)
 
+    if operator_estop_event.is_set():
+        return
     start_zeroing_frame = GsUsbFrame(can_id=0x600 + motor_id, data=bytes.fromhex("2B4060001F000000"))
     dev.send(start_zeroing_frame)
     print(f"Motor {motor_id} zeroing started")
@@ -1489,6 +1789,9 @@ def launchMoveCommand(dev, motors_list):
     # Launch move commands for all relevant motors
     try:
         with can_lock:
+            if operator_estop_event.is_set():
+                print("Move command suppressed after GUI E-STOP.")
+                return
             for motor in motors_to_move:
                 motor_launch_frame = GsUsbFrame(
                     can_id=0x600 + motor.node_id, 
@@ -1714,11 +2017,15 @@ def rotateto1000(dev):
     launchMoveCommand(dev, motors)
     time.sleep(3)  # Wait for pitch motor to start moving
 
+    if operator_estop_event.is_set():
+        return
     setUpVertMotorMove(dev, vert1, vert_travel, 10, 100, 100)
     setUpVertMotorMove(dev, vert2, vert_travel, 10, 100, 100)
     launchMoveCommand(dev, motors)
     time.sleep(0.5)  # Wait for vertical motors to start moving
 
+    if operator_estop_event.is_set():
+        return
     # setUpHoriMotorMove(dev, hori1, hori_travel, 7, 100, 100)
     # setUpHoriMotorMove(dev, hori2, hori_travel, 7, 100, 100)
     # launchMoveCommand(dev, motors)
@@ -1730,8 +2037,12 @@ def rotateto1000(dev):
 def autoZeroing(dev,motors):
 
     ## Zeroing hori motors
+    if operator_estop_event.is_set():
+        return
     zeroing_motor(hori1, dev, motors)
     zeroing_motor(hori2, dev, motors)
+    if operator_estop_event.is_set():
+        return
     start_zeroing_frame = GsUsbFrame(can_id=0x600 + hori1, data=bytes.fromhex("2B4060001F000000"))
     start_zeroing_frame1 = GsUsbFrame(can_id=0x600 + hori2, data=bytes.fromhex("2B4060001F000000"))
     dev.send(start_zeroing_frame)
@@ -1740,11 +2051,14 @@ def autoZeroing(dev,motors):
     time.sleep(1)  # Wait for pitch motor to start zeroing
 
 
-
+    if operator_estop_event.is_set():
+        return
 
     ## Zeroing vert motors
     zeroing_motor(vert1, dev, motors)
     zeroing_motor(vert2, dev, motors)
+    if operator_estop_event.is_set():
+        return
     start_zeroing_frame = GsUsbFrame(can_id=0x600 + vert1, data=bytes.fromhex("2B4060001F000000"))
     start_zeroing_frame1 = GsUsbFrame(can_id=0x600 + vert2, data=bytes.fromhex("2B4060001F000000"))
     dev.send(start_zeroing_frame)
@@ -1753,6 +2067,8 @@ def autoZeroing(dev,motors):
 
     ## Zeroing pitch motor
     zeroing_motor(pitch, dev, motors)
+    if operator_estop_event.is_set():
+        return
     start_zeroing_frame = GsUsbFrame(can_id=0x600 + pitch, data=bytes.fromhex("2B4060001F000000"))
     dev.send(start_zeroing_frame)
     print(f"Pitch Motor  zeroing started")
@@ -1760,6 +2076,8 @@ def autoZeroing(dev,motors):
 
 
     ## Zeroing rotary motor
+    if operator_estop_event.is_set():
+        return
     zeroing_motor(rotary, dev, motors)
 
 
@@ -1777,7 +2095,29 @@ def main():
         action="store_true",
         help="After a successful scan, run menu option 2 with NMT state 01",
     )
+    parser.add_argument("--operator-gui-host")
+    parser.add_argument("--operator-gui-port", type=int)
+    parser.add_argument("--operator-gui-token")
     args = parser.parse_args()
+    gui_arguments = (
+        args.operator_gui_host,
+        args.operator_gui_port,
+        args.operator_gui_token,
+    )
+    if any(value is not None for value in gui_arguments) and not all(
+        value is not None for value in gui_arguments
+    ):
+        parser.error(
+            "--operator-gui-host, --operator-gui-port, and "
+            "--operator-gui-token must be provided together."
+        )
+    operator_estop_event.clear()
+    operator_estop_feedback_complete.clear()
+    if args.operator_gui_host:
+        try:
+            MOTOR_ESTOP_REQUEST_FILE.unlink()
+        except FileNotFoundError:
+            pass
     automatic_option = 1
     startup_nmt_pending = True
     automatic_nmt_pending = False
@@ -1794,6 +2134,11 @@ def main():
 
     try:
         while True:
+            if operator_estop_event.is_set():
+                wait_for_operator_estop_feedback()
+                print("GUI E-STOP activated; automatic motor control is stopping.")
+                return
+
             if automatic_option is not None:
                 print(automatic_option)
                 user_input = str(automatic_option)
@@ -1839,6 +2184,14 @@ def main():
                     reader_thread.daemon = True
                     reader_thread.start()
                     print("Reader thread started.")
+                    if args.operator_gui_host:
+                        operator_monitor_thread = threading.Thread(
+                            target=operator_motor_monitor,
+                            args=(args, dev, motors, stop_event),
+                            daemon=True,
+                        )
+                        operator_monitor_thread.start()
+                        print("Operator GUI motor monitor started.")
                     time.sleep(0.5)  # Give the reader thread a moment to start and read any initial frames
 
                     disable_stepper_28XTpdo(dev)
@@ -1865,6 +2218,23 @@ def main():
                     t_poll.daemon = True
                     t_poll.start()
                     print("Vertical sync monitoring is now RUNNING in the background.")
+
+                    hori_sync_stop_event = threading.Event()
+                    hori_poll = threading.Thread(
+                        target=horizontal_sync_monitoring,
+                        args=(
+                            dev,
+                            motors,
+                            HORIZONTAL_SYNC_TOLERANCE_CM,
+                            0.01,
+                            hori_sync_stop_event,
+                        ),
+                    )
+                    hori_poll.daemon = True
+                    hori_poll.start()
+                    print(
+                        "Horizontal sync monitoring is now RUNNING in the background."
+                    )
 
                     time.sleep(0.5)  # Allow some time for threads to start and stabilize
 
@@ -1919,12 +2289,15 @@ def main():
                 dev.send(nmtAll2Op_frame)
                 vertPreMove(dev, motors)
                 if automatic_zeroing_confirmation_pending:
-                    confirmation = input(
+                    confirmation = confirm_demo_step(
+                        args,
+                        "Automatic zeroing",
                         "CAN bus is configured and NMT state 01 is active. "
-                        "Enter 'y' to start automatic zeroing (option 10): "
-                    ).strip().lower()
+                        "Confirm to start automatic zeroing (option 10): ",
+                        "motor_zeroing",
+                    )
                     automatic_zeroing_confirmation_pending = False
-                    if confirmation == "y":
+                    if confirmation:
                         automatic_option = 10
                     else:
                         print("Automatic zeroing cancelled.")
@@ -1983,6 +2356,7 @@ def main():
                     print("Please scan for a device first (Option 1).")
                     continue
 
+                automatic_demo_mode = automatic_localization_pending
                 start_motor_motion_debug_log()
                 inspection_motion_direction = 0.0
                 print("Motor motion diagnostic logging enabled for option 4.")
@@ -2001,6 +2375,8 @@ def main():
                         "AprilTag export will start in 10 seconds."
                     )
 
+                if automatic_demo_mode:
+                    start_capsule_photo_capture()
                 # Initialize motors and release brakes
                 motors_init_brakeRelease(dev, motors)
                 ## speed is 65
@@ -2013,7 +2389,17 @@ def main():
                 relPitchSpeed = 20
                 relPitchAcc = 30
 
-                print("\nStarting movement sequence. Press Enter to start each movement, or 'q' for emergency stop.")
+                if automatic_demo_mode:
+                    print(
+                        "\nStarting demo movement sequence. Movements launch "
+                        "automatically after the motor-stop and timing checks; "
+                        "press 'q' for emergency stop."
+                    )
+                else:
+                    print(
+                        "\nStarting movement sequence. Press Enter to start "
+                        "each movement, or 'q' for emergency stop."
+                    )
 
                 next_movement_allowed_at = 0.0
                 for i, movement in enumerate(rev_movement_sequence):
@@ -2044,10 +2430,25 @@ def main():
                     print(f"Movement {i+1} configured: Rotary={relRotaryDeg}°, Vert={relVertDisp}cm, Hori={relHoriDisp}cm, Pitch={relPitchDeg}°")
                     print("Pitch Motor Pos: ", motors[5].current_position_real_unit)
 
-                    print("Motors configured. Press Enter to launch this movement, or 'q' to emergency stop.")
+                    if automatic_demo_mode:
+                        print(
+                            "Motors configured. Movement will launch automatically "
+                            "after motor-stop and timing checks; the GUI E-STOP "
+                            "remains available while motors are moving."
+                        )
+                    else:
+                        print(
+                            "Motors configured. Press Enter to launch this "
+                            "movement, or 'q' to emergency stop."
+                        )
 
                     # Wait for Enter or 'q'
+                    reported_motor_moving = False
                     while True:
+                        if operator_estop_event.is_set():
+                            wait_for_operator_estop_feedback()
+                            print("Movement sequence aborted by GUI E-STOP.")
+                            return
 
                         all_stop = True
 
@@ -2057,6 +2458,16 @@ def main():
                                 # print(f"Motor {motor.node_id} ({motor.name}) is still moving.")
                                 
                         # print(f"all stop: {all_stop}")
+                        motor_moving = not all_stop
+                        if motor_moving != reported_motor_moving:
+                            notify_operator_motor_state(
+                                args,
+                                motor_moving,
+                                i + 1,
+                                len(rev_movement_sequence),
+                            )
+                            reported_motor_moving = motor_moving
+
                         if all_stop and time.time() >= next_movement_allowed_at:
                             data_to_send = {
                                 "record_data": True
@@ -2065,7 +2476,6 @@ def main():
                             time.sleep(0.5)  # Wait a moment to ensure data is sent before launching next command
                             launchMoveCommand(dev, motors)
                             print(f"Movement {i+1} launched.")
-                            time.sleep(1)  # Small delay to ensure command is sent before checking for next input
                             if relRotaryDeg != 0:
                                 rotary_duration = calculate_rotary_motion_duration(
                                     relRotaryDeg,
@@ -2074,6 +2484,7 @@ def main():
                                 )
                                 next_movement_allowed_at = (
                                     time.time()
+                                    + 1.0
                                     + rotary_duration
                                     + ROTARY_MOTION_SAFETY_MARGIN_SECONDS
                                 )
@@ -2086,39 +2497,17 @@ def main():
                                     )
                                 )
                             else:
-                                next_movement_allowed_at = time.time()
+                                next_movement_allowed_at = time.time() + 1.0
                             break  # Proceed to next movement                                
 
                         if msvcrt.kbhit():  # Check if a key has been pressed
                             key = msvcrt.getch().decode('utf-8').lower()
                             if key == 'q':
-                                # Send Quick Stop command to all motors
-                                for motor in motors:
-                                    quick_stop_frame = GsUsbFrame(
-                                        can_id=0x600 + motor.node_id,
-                                        data=bytes.fromhex("2B4060000B000000")  # Quick Stop
-                                    )
-                                    try:
-                                        dev.send(quick_stop_frame)
-                                        print(f"Emergency stop: Quick Stop sent to Motor {motor.node_id} ({motor.name})")
-                                    except Exception as e:
-                                        print(f"Failed to send Quick Stop to Motor {motor.node_id}: {e}")
-                                
-                                # Reset to Switch On Disabled state
-                                for motor in motors:
-                                    reset_frame = GsUsbFrame(
-                                        can_id=0x600 + motor.node_id,
-                                        data=bytes.fromhex("2B40600006000000")  # Controlword 0x0006: Switch On Disabled
-                                    )
-                                    try:
-                                        dev.send(reset_frame)
-                                        print(f"Reset: Motor {motor.node_id} ({motor.name}) set to Switch On Disabled")
-                                    except Exception as e:
-                                        print(f"Failed to reset Motor {motor.node_id}: {e}")
+                                send_quick_stop_and_disable(dev, motors)
                                 
                                 print("Movement sequence aborted due to emergency stop.")
                                 return  # Exit Option 10
-                            elif key == '\r' :  # Enter key
+                            elif key == '\r' and not automatic_demo_mode:
                                 launchMoveCommand(dev, motors)
                                 print(f"Movement {i+1} launched.")
                                 break  # Proceed to next movement
@@ -2133,7 +2522,12 @@ def main():
                         "to complete before marking the inspection complete."
                         % remaining_rotation_time
                     )
-                    time.sleep(remaining_rotation_time)
+                    if args.operator_gui_host:
+                        if operator_estop_event.wait(remaining_rotation_time):
+                            print("Movement sequence aborted by GUI E-STOP.")
+                            return
+                    else:
+                        time.sleep(remaining_rotation_time)
                 request_inspection_complete_export()
                 print("Movement sequence completed.")
 
@@ -2421,15 +2815,20 @@ def main():
                     print("Please scan for a device first (Option 1).")
                     continue
                 autoZeroing(dev,motors)
+                if operator_estop_event.is_set():
+                    continue
                 if automatic_rotation_confirmation_pending:
                     print("Waiting 15 seconds before allowing rotation to start...")
                     time.sleep(15)
-                    confirmation = input(
-                        "Make sure the motors all stopped zeroing. "
-                        "Enter 'y' to move motor to starting position (option 11): "
-                    ).strip().lower()
+                    confirmation = confirm_demo_step(
+                        args,
+                        "Motor zeroing complete",
+                        "Make sure the motors all stopped zeroing. Confirm to "
+                        "move the motor to the starting position (option 11): ",
+                        "motor_rotation",
+                    )
                     automatic_rotation_confirmation_pending = False
-                    if confirmation == "y":
+                    if confirmation:
                         automatic_option = 11
                     else:
                         print("Rotation cancelled.")
@@ -2438,13 +2837,18 @@ def main():
                     print("Please scan for a device first (Option 1).")
                     continue
                 rotateto1000(dev)
+                if operator_estop_event.is_set():
+                    continue
                 if automatic_demo_confirmation_pending:
-                    confirmation = input(
-                        "Make sure all motors have stopped moving. Confirm starting demo sequence (option 4). "
-                        "Press 'y' to start demo: "
-                    ).strip().lower()
+                    confirmation = confirm_demo_step(
+                        args,
+                        "Start demo sequence",
+                        "Make sure all motors have stopped moving. Confirm "
+                        "starting the demo sequence (option 4).",
+                        "motor_demo_start",
+                    )
                     automatic_demo_confirmation_pending = False
-                    if confirmation == "y":
+                    if confirmation:
                         automatic_localization_pending = True
                         automatic_demo_after_offset_pending = True
                         automatic_option = 13
@@ -2478,10 +2882,26 @@ def main():
                 t_poll.daemon = True
                 t_poll.start()
                 print("Vertical sync monitoring is now RUNNING in the background.")
+
+                hori_sync_stop_event = threading.Event()
+                hori_poll = threading.Thread(
+                    target=horizontal_sync_monitoring,
+                    args=(
+                        dev,
+                        motors,
+                        HORIZONTAL_SYNC_TOLERANCE_CM,
+                        0.001,
+                        hori_sync_stop_event,
+                    ),
+                )
+                hori_poll.daemon = True
+                hori_poll.start()
+                print("Horizontal sync monitoring is now RUNNING in the background.")
                 
                 # Store the stop events for cleanup
                 threads.append(('sync', sync_stop_event))
                 threads.append(('vert_sync', vert_sync_stop_event))
+                threads.append(('horizontal_sync', hori_sync_stop_event))
 
             elif user_input == "13":
                 magnet_offset(motors)

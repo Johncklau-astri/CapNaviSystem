@@ -2,6 +2,10 @@ import importlib.util
 import struct
 import sys
 import types
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
 
 
 ROOT = __import__('pathlib').Path(__file__).resolve().parents[1]
@@ -29,6 +33,43 @@ def load_module():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def test_calibration_timeout_alerts_gui_and_preserves_exception(monkeypatch):
+    module = load_module()
+    args = SimpleNamespace(
+        calibration_trials=19,
+        calibration_warmup_trials=0,
+        calibration_output='capsule_clock_calibration.json',
+        operator_gui_host='127.0.0.1',
+        operator_gui_port=43210,
+        operator_gui_token='session-token',
+    )
+    calibration = Mock(
+        side_effect=TimeoutError(
+            'Timed out waiting for the second image-start marker'
+        )
+    )
+    alert = Mock()
+    monkeypatch.setattr(module, 'run_time_calibration', calibration)
+    monkeypatch.setattr(module, 'report_operator_alert', alert)
+
+    with pytest.raises(TimeoutError, match='second image-start marker'):
+        module.run_time_calibration_for_operator(args)
+
+    calibration.assert_called_once_with(
+        trials=19,
+        warmup_trials=0,
+        output_file='capsule_clock_calibration.json',
+    )
+    alert.assert_called_once_with(
+        '127.0.0.1',
+        43210,
+        'session-token',
+        'Capsule calibration failed',
+        'Capsule calibration fail, Please turn off capsule power and '
+        'then restart the demo',
+    )
 
 
 def test_newest_sensor_timestamp_ignores_stale_packets(tmp_path, monkeypatch):
@@ -225,6 +266,8 @@ def test_main_starts_normal_extraction_after_time_calibration(monkeypatch):
             calibration_warmup_trials=1,
             calibration_output='clock.json',
             skip_time_calibration=False,
+            debug_ingestion=False,
+            disable_motor_yaw_correction=False,
         ),
     )
     monkeypatch.setattr(
@@ -292,6 +335,8 @@ def test_main_can_skip_time_calibration(monkeypatch):
             calibration_warmup_trials=1,
             calibration_output='clock.json',
             skip_time_calibration=True,
+            debug_ingestion=False,
+            disable_motor_yaw_correction=False,
         ),
     )
     monkeypatch.setattr(

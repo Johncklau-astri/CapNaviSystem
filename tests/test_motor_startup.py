@@ -1,8 +1,11 @@
+import threading
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
 import motorControl
+import demo_operator_bridge
 
 
 @pytest.fixture
@@ -46,6 +49,201 @@ def assert_operational_frame(device):
     assert bytes(frame.data[:2]) == b"\x01\x00"
 
 
+def test_demo_confirmation_uses_operator_gui_when_configured(monkeypatch):
+    gui_confirmation = Mock(return_value=True)
+    monkeypatch.setattr(motorControl, "request_operator_confirmation", gui_confirmation)
+    args = SimpleNamespace(
+        operator_gui_host="127.0.0.1",
+        operator_gui_port=54321,
+        operator_gui_token="session-token",
+    )
+
+    confirmed = motorControl.confirm_demo_step(
+        args, "Start demo", "Check the area.", "motor_demo_start"
+    )
+
+    assert confirmed is True
+    gui_confirmation.assert_called_once_with(
+        "127.0.0.1",
+        54321,
+        "session-token",
+        "Start demo",
+        "Check the area.",
+        "motor_demo_start",
+    )
+
+
+def test_demo_confirmation_keeps_terminal_fallback(monkeypatch):
+    args = SimpleNamespace(
+        operator_gui_host=None,
+        operator_gui_port=None,
+        operator_gui_token=None,
+    )
+    terminal_input = Mock(return_value="y")
+    monkeypatch.setattr("builtins.input", terminal_input)
+
+    assert motorControl.confirm_demo_step(
+        args, "Start demo", "Confirm?", "motor_demo_start"
+    )
+    terminal_input.assert_called_once_with("Confirm?")
+
+
+def test_capsule_photo_capture_starts_with_the_demo_movement(monkeypatch):
+    run = Mock()
+    monkeypatch.setattr(motorControl.subprocess, "run", run)
+    monkeypatch.setattr(motorControl.sys, "executable", "python.exe")
+
+    motorControl.start_capsule_photo_capture()
+
+    run.assert_called_once()
+    command = run.call_args.args[0]
+    assert command[:2] == ["python.exe", "-c"]
+    assert "at+photo=p,1,100000\\r" in command[2]
+    assert "at+photo+\\r" in command[2]
+    assert run.call_args.kwargs == {"check": True}
+
+
+def test_gui_estop_uses_existing_quick_stop_and_disable_frames(
+    monkeypatch, tmp_path
+):
+    request_file = tmp_path / "estop_request"
+    request_file.write_text("stop\n", encoding="ascii")
+    monkeypatch.setattr(motorControl, "MOTOR_ESTOP_REQUEST_FILE", request_file)
+    device = Mock()
+    motors = [
+        SimpleNamespace(node_id=2, name="rotary"),
+        SimpleNamespace(node_id=3, name="pitch"),
+    ]
+    args = SimpleNamespace(operator_gui_host="127.0.0.1")
+
+    requested = motorControl.handle_operator_estop_request(args, device, motors)
+
+    assert requested is True
+    assert not request_file.exists()
+    sent_frames = [call.args[0] for call in device.send.call_args_list]
+    assert [frame.can_id for frame in sent_frames] == [0x602, 0x602, 0x603, 0x603]
+    assert [bytes(frame.data) for frame in sent_frames] == [
+        bytes.fromhex("2B4060000B000000"),
+        bytes.fromhex("2B40600006000000"),
+        bytes.fromhex("2B4060000B000000"),
+        bytes.fromhex("2B40600006000000"),
+    ]
+    assert motorControl.operator_estop_event.is_set()
+    motorControl.operator_estop_event.clear()
+
+
+def test_gui_estop_request_creates_signal_file(monkeypatch, tmp_path):
+    request_file = tmp_path / "estop_request"
+    monkeypatch.setattr(
+        demo_operator_bridge,
+        "MOTOR_ESTOP_REQUEST_FILE",
+        request_file,
+    )
+
+    demo_operator_bridge.request_motor_emergency_stop()
+
+    assert request_file.read_text(encoding="ascii") == "stop\n"
+
+
+def test_gui_motor_monitor_services_estop_request(monkeypatch, tmp_path):
+    request_file = tmp_path / "estop_request"
+    request_file.write_text("stop\n", encoding="ascii")
+    monkeypatch.setattr(motorControl, "MOTOR_ESTOP_REQUEST_FILE", request_file)
+    device = Mock()
+    motor = SimpleNamespace(
+        node_id=2,
+        name="rotary",
+        is_stopped=True,
+        last_update_time=motorControl.time.time(),
+    )
+    args = SimpleNamespace(
+        operator_gui_host="127.0.0.1",
+        operator_gui_port=54321,
+        operator_gui_token="session-token",
+    )
+    stop_event = threading.Event()
+
+    def report_state(*_args, **_kwargs):
+        if motorControl.operator_estop_event.is_set():
+            stop_event.set()
+
+    monkeypatch.setattr(motorControl, "notify_operator_motor_state", report_state)
+    motorControl.operator_estop_event.clear()
+
+    motorControl.operator_motor_monitor(args, device, [motor], stop_event)
+
+    assert not request_file.exists()
+    assert device.send.call_count == 2
+    assert motorControl.operator_estop_event.is_set()
+    assert motorControl.operator_estop_feedback_complete.is_set()
+    motorControl.operator_estop_event.clear()
+    motorControl.operator_estop_feedback_complete.clear()
+
+
+def test_stopped_feedback_requires_every_motor_to_be_fresh_and_stationary():
+    now = 100.0
+    motors = [
+        SimpleNamespace(is_stopped=True, last_update_time=99.9),
+        SimpleNamespace(is_stopped=True, last_update_time=99.8),
+    ]
+
+    assert motorControl.has_fresh_stationary_motor_feedback(motors, now=now)
+
+    motors[1].is_stopped = False
+    assert not motorControl.has_fresh_stationary_motor_feedback(motors, now=now)
+
+    motors[1].is_stopped = True
+    motors[1].last_update_time = 98.0
+    assert not motorControl.has_fresh_stationary_motor_feedback(motors, now=now)
+
+
+@pytest.mark.parametrize(
+    ("hori1_position", "hori2_position", "hori1_update", "hori2_update", "stops"),
+    [
+        (1.0, 1.5, 99.9, 99.9, False),
+        (1.0, 1.51, 99.9, 99.9, True),
+        (0.0, 0.51, 99.9, 99.9, True),
+        (1.0, 2.0, 99.4, 99.9, False),
+    ],
+)
+def test_horizontal_sync_monitor_stops_only_for_fresh_over_limit_feedback(
+    monkeypatch,
+    hori1_position,
+    hori2_position,
+    hori1_update,
+    hori2_update,
+    stops,
+):
+    stop_event = threading.Event()
+    emergency_stop = Mock()
+    motors = [
+        SimpleNamespace(
+            name="hori1",
+            current_position_real_unit=hori1_position,
+            last_update_time=hori1_update,
+        ),
+        SimpleNamespace(
+            name="hori2",
+            current_position_real_unit=hori2_position,
+            last_update_time=hori2_update,
+        ),
+    ]
+    monkeypatch.setattr(motorControl.time, "time", lambda: 100.0)
+    monkeypatch.setattr(motorControl.time, "sleep", lambda _interval: stop_event.set())
+    monkeypatch.setattr(motorControl, "emergency_stop_all", emergency_stop)
+
+    motorControl.horizontal_sync_monitoring(
+        Mock(),
+        motors,
+        stop_event=stop_event,
+    )
+
+    if stops:
+        emergency_stop.assert_called_once()
+    else:
+        emergency_stop.assert_not_called()
+
+
 def test_default_startup_scans_and_sends_operational_nmt(startup, monkeypatch):
     device, scan, premove = startup
     prompts = run_until_menu_exhausted(monkeypatch)
@@ -57,6 +255,13 @@ def test_default_startup_scans_and_sends_operational_nmt(startup, monkeypatch):
     assert_operational_frame(device)
     premove.assert_called_once_with(device, motorControl.motors)
     assert len(prompts) == 1 and "Choose an option" in prompts[0]
+    horizontal_monitors = [
+        call
+        for call in motorControl.threading.Thread.call_args_list
+        if call.kwargs.get("target") is motorControl.horizontal_sync_monitoring
+    ]
+    assert len(horizontal_monitors) == 1
+    assert horizontal_monitors[0].kwargs["args"][2] == 0.5
 
 
 @pytest.mark.parametrize("failure", ["not_found", "bitrate"])

@@ -1,7 +1,7 @@
 # CapNavi Automatic Demo Setup
 
 This guide explains how to start the CapNavi robot demo with the one-click
-PowerShell launcher.
+PowerShell launcher and the CapNavi Demo Operator GUI.
 
 The launcher is:
 
@@ -15,8 +15,23 @@ Run the command from:
 C:\Users\johncklau\Desktop\CapNaviSystem
 ```
 
-The launcher opens separate PowerShell windows for the position-estimation,
-capsule-orientation, and motor-control programs.
+The launcher opens the CapNavi Demo Operator GUI for physical checks and
+confirmations. Separate program windows may still open for position
+estimation, capsule orientation, and motor control, but the guided workflow
+does not require entering confirmations in those windows.
+The operator GUI stays on top of newly opened module windows.
+
+The operator GUI uses larger prompt text and buttons for easier visibility;
+the enabled Complete button is green.
+When previous-run data is cleared, separate Output and Export progress bars
+show the percentage of files deleted. The percentage is based on file count,
+not total file size, and the cleanup indicators disappear when both directories
+are finished.
+
+Optional step pictures can be placed in `demo_images` beside the launcher.
+Supported filenames use the step ID, such as `coil_safety.png`,
+`fx3_setup.jpg`, or `motor_zeroing.png`. Supported extensions are PNG, JPG,
+JPEG, GIF, and BMP.
 
 ## Before starting
 
@@ -121,9 +136,17 @@ The directory should contain the exported capture bundles. If Windows
 returns `mount error(13): Permission denied`, guest SMB access is disabled;
 use a Windows account credentials file instead of the `guest` option.
 
-## Startup prompts
+## Startup checklist
 
-Each confirmation requires entering `y` or `Y` and pressing Enter.
+Start the workflow with:
+
+```powershell
+.\start_demo.ps1
+```
+
+The CapNavi Demo Operator window shows each instruction and its optional
+reference image. Select **I have completed this step** after completing the
+physical check. Select **Cancel workflow** to decline the current checkpoint.
 
 ### 1. R disk check
 
@@ -146,30 +169,28 @@ unavailable. No user confirmation is required for this step.
 ### 2. Coil safety
 
 ```text
-Coil is set to 10Hz AC Sine wave with current of 12A reading.
-REMEMBER: Slowly increase the current to 12A, or it will burn the driver.
-And REMEMBER to slowly decrease to zero for shutting off.
-Press 'y' to continue
+Coil is set to 10Hz AC Sine wave with current of 12A reading
+REMEMBER:
+1: Make sure before turning on, gain is set to MINIMUM
+2:Slowly increase the current to 12A, or it will burn the driver
+3: slowly decrease to zero for shutting off
+
+Refer to manuel "How to turn on coil"
 ```
 
 Do not continue until the coil and driver safety procedure is understood.
 
-### 3. Capsule warm-up
+### 3. Recorder and capsule
 
 ```text
-Capsule is warmed up by taking photos continuously for at least 10 minutes
-so the sensor will not be badly affected by temperature difference.
-Press 'y' to continue
+1: Capsule power is OFF
+2: Recorder is re-flashed using eclipse in Virtualbox.
+3: Capsule is powered ON
+
+Refer to manuel "How to flash Recorder program"
 ```
 
-### 4. Recorder and capsule
-
-```text
-Recorder and capsule are powered on and recorder program is flashed.
-Press 'y' to continue
-```
-
-### 5. Previous PowerShell windows
+### 4. Previous PowerShell windows
 
 The launcher automatically closes visible PowerShell windows from previous
 runs. It excludes the active launcher process and does not ask for confirmation.
@@ -227,25 +248,28 @@ R:\Release_Internal_V1A\FX3Display.exe
 The launcher then displays:
 
 ```text
-FX3 setup checklist:
-1. Set Resolution to 1080x720
-2. Enable "Image Information Frame"
-3. Disable "Show Image"
-4. Press Start
+FX3 has been opened
+Please complete:
+1: Set Resolution to 1080x720
+2: Enable Image Information Frame
+3: Disable Show Image
+4: Press start
+
+Refer to manuel "How to use FX3 program"
 ```
 
-Configure the newly opened FX3 program and confirm with `y` after it is ready.
+Configure the newly opened FX3 program, then confirm in the operator GUI.
 
 ### Linux algorithm prompt
 
-The launcher asks:
+The operator GUI asks:
 
 ```text
-Start algorithm on linux machine. Mount the SMB share and start the reconstruction algorithm, then press 'y' to continue
+Mount the CapNaviExport SMB share and start the reconstruction algorithm on the Linux machine.
 ```
 
 Mount the `CapNaviExport` share and start the reconstruction algorithm on Linux
-before confirming this single prompt.
+before confirming in the operator GUI.
 
 ## Position estimation and capsule orientation
 
@@ -263,6 +287,10 @@ python -u .\capsule_orientation.py `
     --calibration-warmup-trials 0
 ```
 
+The launcher supplies private operator-GUI connection arguments so a clock
+calibration timeout can show an alert. Running the command manually without
+those arguments continues to report failures in the terminal.
+
 The capsule-orientation output is saved to:
 
 ```text
@@ -273,6 +301,10 @@ Clock calibration prefers the second image's telemetry. If only the first
 image has a fresh sidecar, it can use that image's start time instead, provided
 both captured images can be matched unambiguously. Captures without a usable
 sidecar are retried; calibration fails rather than guessing an offset.
+When clock calibration times out in the launcher workflow, the operator GUI
+shows an alert instructing the operator to turn off capsule power and restart
+the demo. The original traceback remains in the capsule terminal and startup
+log.
 
 For diagnosing unexpected angle transitions, capsule orientation also writes
 one row per processed sample to:
@@ -412,7 +444,7 @@ at+photo+
 
 ## Motor safety confirmation
 
-Before starting motor control, the launcher displays:
+Before starting motor control, the operator GUI displays:
 
 ```text
 Before starting motorControl.py, confirm all of the following:
@@ -421,9 +453,11 @@ Before starting motorControl.py, confirm all of the following:
 3. Restart the CAN bus USB connection.
 ```
 
-Enter `y` to continue.
+Confirm in the operator GUI after completing these checks.
 
-The launcher then starts:
+When launched by `start_demo.ps1`, the motor controller receives private
+operator-GUI connection arguments automatically. Running the command manually
+continues to use its terminal prompts:
 
 ```powershell
 python .\motorControl.py --auto-scan --auto-nmt
@@ -436,7 +470,13 @@ option 2 with state `01` after the converter is configured. If the scan fails,
 use option 1 to retry. The automatic NMT command skips the motor-power prompt
 and option 2 performs a brief vertical pre-move, so ensure the system is
 unobstructed and motor power has been restarted before starting the module.
-The `--auto-nmt` flag additionally enables the later guided demo prompts.
+The `--auto-nmt` flag enables the later guided demo prompts. When started by
+the launcher, those prompts appear in the operator GUI.
+
+At the zeroing, starting-position, and demo-start checkpoints, the Complete
+button remains disabled until fresh feedback for every motor confirms that
+positions have been unchanged for at least 0.25 seconds. Missing or stale motor
+feedback keeps the button disabled.
 
 ### Option 1: Connect the CAN bus converter
 
@@ -447,7 +487,9 @@ The motor controller automatically:
 - Starts `GS_CAN_MODE_NORMAL`.
 - Starts the CAN reader thread.
 - Starts the SYNC thread.
-- Starts vertical synchronization monitoring.
+- Starts vertical and horizontal synchronization monitoring. Horizontal motor
+  feedback is checked against a 0.5 cm difference limit; an exceeded limit
+  triggers the motor controller's emergency stop.
 - Starts motor position printing.
 
 ### Option 2: Set NMT state
@@ -462,14 +504,14 @@ The motor-power confirmation is automatically answered with `y`.
 
 ### Option 10: Automatic zeroing
 
-The motor terminal asks:
+The operator GUI asks:
 
 ```text
 CAN bus is configured and NMT state 01 is active.
-Enter 'y' to start automatic zeroing (option 10):
+Confirm to start automatic zeroing (option 10):
 ```
 
-Enter `y` to start automatic zeroing.
+Confirm after the CAN bus is configured and the system is ready for zeroing.
 
 ### Option 11: Rotate to 1000
 
@@ -479,26 +521,27 @@ After option 10, the launcher waits 15 seconds:
 Waiting 15 seconds before allowing rotation to start...
 ```
 
-It then asks:
+The operator GUI then asks:
 
 ```text
 Make sure the motors all stopped zeroing.
-Enter 'y' to start rotation (option 11):
+Confirm to move the motor to the starting position (option 11):
 ```
 
-Enter `y` only after confirming that zeroing has stopped.
+Confirm only after zeroing has stopped.
 
 ### Demo confirmation
 
-After option 11, the motor terminal asks:
+After option 11, the operator GUI asks:
 
 ```text
 Make sure all motors have stopped moving.
 Confirm starting demo sequence (option 4).
-Press 'y' to start demo:
 ```
 
-Enter `y` to continue.
+Confirm only after all motors have stopped. The movement sequence then
+continues automatically under its existing motor-stop and timing checks; there
+is no GUI confirmation for each individual movement.
 
 ### Option 13: Set motor offsets
 
@@ -510,6 +553,14 @@ No confirmation is required for option 13.
 ### Option 4: Start the demo
 
 Option 4 then starts the demo movement sequence immediately.
+Continuous capsule photo capture starts at this point, after the operator has
+confirmed the demo sequence. Clock calibration alone does not start capture.
+
+While motor position feedback indicates movement, the operator GUI displays
+an E-STOP button. It requests the motor controller's existing Quick Stop
+followed by Switch On Disabled command for every motor. If the GUI cannot
+confirm that the motors stopped, use the physical E-STOP. This software button
+is not a safety-rated replacement for the physical E-STOP.
 
 At the same time, a background timer starts. After 10 seconds, the launcher
 starts:
