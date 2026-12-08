@@ -35,9 +35,8 @@ def test_capsule_warmup_is_not_a_preparation_step():
         "Coil is set to 10Hz AC Sine wave with current of 12A reading\n"
         "REMEMBER:\n"
         "1: Make sure before turning on, gain is set to MINIMUM\n"
-        "2:Slowly increase the current to 12A, or it will burn the driver\n"
-        "3: slowly decrease to zero for shutting off\n\n"
-        'Refer to manuel "How to turn on coil"'
+        "2: Wait for 2mins to warm up\n"
+        "3: :Slowly increase the current to 12A, or it will burn the driver"
     )
     assert PREPARATION_STEPS[1][1] == (
         "1: Capsule power is OFF\n"
@@ -103,6 +102,7 @@ def test_motor_checkpoint_waits_for_confirmed_stop_feedback():
     gui.confirm_button = FakeWidget()
     gui.cancel_button = FakeWidget()
     gui.estop_button = FakeWidget()
+    gui.estop_button.pack()
     gui.status = FakeWidget()
     gui.progress = FakeWidget()
     gui.step_title = FakeWidget()
@@ -113,6 +113,8 @@ def test_motor_checkpoint_waits_for_confirmed_stop_feedback():
         {"moving": False, "all_stopped": True, "observed_at": 0.5}
     )
     assert gui.confirm_button.options["state"] == "disabled"
+    assert gui.estop_button.visible
+    assert gui.estop_button.options["state"] == "normal"
 
     gui.update_motor_state(
         {"moving": True, "all_stopped": False, "observed_at": 1.5}
@@ -127,8 +129,45 @@ def test_motor_checkpoint_waits_for_confirmed_stop_feedback():
     )
 
     assert gui.confirm_button.options["state"] == "normal"
+    assert gui.estop_button.visible
     gui.confirm_step()
     assert gui.pending_request is None
+
+
+def test_estop_button_appears_after_robot_safety_confirmation():
+    gui = StartupGui.__new__(StartupGui)
+    gui.pending_request = {
+        "image_id": "robot_safety",
+        "event": threading.Event(),
+        "confirmed": False,
+    }
+    gui.confirmation_requires_stopped_motors = False
+    gui.estop_button = FakeWidget()
+    gui.image_label = FakeWidget()
+    gui.confirm_button = FakeWidget()
+    gui.cancel_button = FakeWidget()
+    gui.status = FakeWidget()
+
+    assert not gui.estop_button.visible
+    gui.confirm_step()
+
+    assert gui.estop_button.visible
+    assert gui.pending_request is None
+
+
+def test_estop_request_is_available_while_motors_are_stopped(monkeypatch):
+    gui = StartupGui.__new__(StartupGui)
+    gui.estop_pending = False
+    gui.estop_button = FakeWidget()
+    gui.status = FakeWidget()
+    request_stop = Mock()
+    monkeypatch.setattr("start_demo_gui.request_motor_emergency_stop", request_stop)
+
+    gui.send_estop()
+
+    request_stop.assert_called_once_with()
+    assert gui.estop_pending
+    assert gui.estop_button.options["state"] == "disabled"
 
 
 def test_cleanup_progress_is_hidden_after_both_directories_finish():

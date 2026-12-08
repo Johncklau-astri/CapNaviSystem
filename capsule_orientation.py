@@ -50,6 +50,7 @@ CALIBRATION_SERIAL_TIMEOUT = 0.1
 CALIBRATION_OUTPUT_FILE = 'capsule_clock_calibration.json'
 CALIBRATION_FILE_WAIT_TIMEOUT = 10.0
 CALIBRATION_SIDECAR_GRACE_TIMEOUT = 0.5
+CALIBRATION_POST_COMPLETION_DELAY_SECONDS = 0.2
 CALIBRATION_TRIGGER_FILE = Path(__file__).with_name(
     ".capsule_calibration_request"
 )
@@ -2464,6 +2465,7 @@ def run_time_calibration(trials=20, output_file=CALIBRATION_OUTPUT_FILE,
                             second_image_start_time = received_time
 
                 second_image_end_time = _wait_for_serial_text(connection, 'ImgCt2', timeout)
+                time.sleep(CALIBRATION_POST_COMPLETION_DELAY_SECONDS)
                 telemetry_file, capsule_timestamp, image_number = _find_newest_sensor_timestamp(
                     processor, previous_names, previous_timestamp,
                     min(timeout, CALIBRATION_SIDECAR_GRACE_TIMEOUT),

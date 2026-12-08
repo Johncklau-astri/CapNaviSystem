@@ -198,6 +198,7 @@ def test_time_calibration_recaptures_when_telemetry_sidecar_is_missing(tmp_path,
     ])
     telemetry_responses = iter([(None, None, None), (tmp_path / 'imgInfo_00004.txt', 205.0, 1)])
     telemetry_timeouts = []
+    sleep_calls = []
 
     def find_telemetry(*args, **kwargs):
         telemetry_timeouts.append(args[3])
@@ -208,6 +209,7 @@ def test_time_calibration_recaptures_when_telemetry_sidecar_is_missing(tmp_path,
     monkeypatch.setattr(module, '_read_serial_line', lambda *args: next(image_starts))
     monkeypatch.setattr(module, '_telemetry_file_snapshot', lambda *args: (set(), -1.0))
     monkeypatch.setattr(module, '_find_newest_sensor_timestamp', find_telemetry)
+    monkeypatch.setattr(module.time, 'sleep', sleep_calls.append)
 
     result = module.run_time_calibration(
         trials=1,
@@ -222,6 +224,7 @@ def test_time_calibration_recaptures_when_telemetry_sidecar_is_missing(tmp_path,
     assert result['trials'][0]['telemetry_image_number'] == 1
     assert result['ignored_first_image'] is False
     assert telemetry_timeouts == [module.CALIBRATION_SIDECAR_GRACE_TIMEOUT] * 2
+    assert sleep_calls == [module.CALIBRATION_POST_COMPLETION_DELAY_SECONDS] * 2
 
 
 def test_main_starts_normal_extraction_after_time_calibration(monkeypatch):

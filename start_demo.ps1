@@ -433,8 +433,7 @@ Write-Host "Please complete:"
 Write-Host "1: Set Resolution to 1080x720"
 Write-Host "2: Enable Image Information Frame"
 Write-Host "3: Disable Show Image"
-Write-Host "4: Press start"
-Write-Host 'Refer to manuel "How to use FX3 program"'
+Write-Host '4: Click "Start"'
 Stop-PreviousFx3Processes
 $fx3Executable = Join-Path $telemetryRoot "FX3Display.exe"
 if (-not (Test-Path -LiteralPath $fx3Executable -PathType Leaf)) {
@@ -448,12 +447,12 @@ $childProcessIds.Add($fx3Process.Id)
 Confirm-Step `
     -Title "FX3 setup" `
     -ImageId "fx3_setup" `
-    -Prompt "FX3 has been opened.`nPlease complete:`n1: Set Resolution to 1080x720`n2: Enable Image Information Frame`n3: Disable Show Image`n4: Press start`n`nRefer to manuel `"How to use FX3 program`"" `
+    -Prompt "Please complete:`n1: Set Resolution to 1080x720`n2: Enable Image Information Frame`n3: Disable Show Image`n4: Click `"Start`"" `
     -ErrorMessage "Launcher startup cancelled because FX3 setup was not confirmed."
 Confirm-Step `
     -Title "Start algorithm on Linux machine" `
     -ImageId "linux_algorithm" `
-    -Prompt "Mount the CapNaviExport SMB share and start the reconstruction algorithm on the Linux machine." `
+    -Prompt 'Start the reconstruction algorithm by clicking "CapNavi Live Reconstruction on Desktop of on Linux Machine" and confirm it is waiting for first completed capture' `
     -ErrorMessage "Launcher startup cancelled because the Linux algorithm was not started."
 
 $positionCommand = "& '$python' '$positionScript' --no-ml"
@@ -520,13 +519,14 @@ Write-Host ""
 Write-Host "================================ ROBOT SAFETY CHECK ================================"
 Write-Host "Before starting motorControl.py, confirm all of the following:"
 Write-Host "1: Make sure the system is unobstructed"
-Write-Host "2: restart the motor power supply"
+Write-Host "2: Make Sure E-stop button is released"
 Write-Host "3: Restart the CAN bus USB connection"
+Write-Host "4: Restart the motor power supply"
 Write-Host "====================================================================================="
 Confirm-Step `
     -Title "Robot safety" `
     -ImageId "robot_safety" `
-    -Prompt "1: Make sure the system is unobstructed`n2: restart the motor power supply`n3: Restart the CAN bus USB connection" `
+    -Prompt "1: Make sure the system is unobstructed`n2: Make Sure E-stop button is released`n3: Restart the CAN bus USB connection`n4: Restart the motor power supply" `
     -ErrorMessage "Motor control startup cancelled because the safety confirmation was not received."
 
 $motorCommand = "& '$python' '$motorScript' --auto-scan --auto-nmt --operator-gui-host '$GuiHost' --operator-gui-port $GuiPort --operator-gui-token '$GuiToken'"

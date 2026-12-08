@@ -62,8 +62,8 @@ Prepare the following items before running `start_demo.ps1`:
     - Enable **Image Information Frame**
     - Disable **Show Image**
     - Press **Start**
-12. Mount the Windows SMB share and start the reconstruction algorithm on the
-    Linux machine.
+12. Click **CapNavi Live Reconstruction on Desktop of on Linux Machine** on the
+    Linux desktop and confirm it is waiting for the first completed capture.
 
 ## Windows and Linux network connection
 
@@ -172,10 +172,8 @@ unavailable. No user confirmation is required for this step.
 Coil is set to 10Hz AC Sine wave with current of 12A reading
 REMEMBER:
 1: Make sure before turning on, gain is set to MINIMUM
-2:Slowly increase the current to 12A, or it will burn the driver
-3: slowly decrease to zero for shutting off
-
-Refer to manuel "How to turn on coil"
+2: Wait for 2mins to warm up
+3: :Slowly increase the current to 12A, or it will burn the driver
 ```
 
 Do not continue until the coil and driver safety procedure is understood.
@@ -245,17 +243,14 @@ The launcher closes any existing `FX3Display.exe` process and opens:
 R:\Release_Internal_V1A\FX3Display.exe
 ```
 
-The launcher then displays:
+The FX3 setup prompt displays:
 
 ```text
-FX3 has been opened
 Please complete:
 1: Set Resolution to 1080x720
 2: Enable Image Information Frame
 3: Disable Show Image
-4: Press start
-
-Refer to manuel "How to use FX3 program"
+4: Click "Start"
 ```
 
 Configure the newly opened FX3 program, then confirm in the operator GUI.
@@ -265,11 +260,10 @@ Configure the newly opened FX3 program, then confirm in the operator GUI.
 The operator GUI asks:
 
 ```text
-Mount the CapNaviExport SMB share and start the reconstruction algorithm on the Linux machine.
+Start the reconstruction algorithm by clicking "CapNavi Live Reconstruction on Desktop of on Linux Machine" and confirm it is waiting for first completed capture
 ```
 
-Mount the `CapNaviExport` share and start the reconstruction algorithm on Linux
-before confirming in the operator GUI.
+Confirm only after the algorithm is waiting for the first completed capture.
 
 ## Position estimation and capsule orientation
 
@@ -301,6 +295,8 @@ Clock calibration prefers the second image's telemetry. If only the first
 image has a fresh sidecar, it can use that image's start time instead, provided
 both captured images can be matched unambiguously. Captures without a usable
 sidecar are retried; calibration fails rather than guessing an offset.
+After each `ImgCt2` completion message, calibration waits 0.2 seconds before
+continuing.
 When clock calibration times out in the launcher workflow, the operator GUI
 shows an alert instructing the operator to turn off capsule power and restart
 the demo. The original traceback remains in the capsule terminal and startup
@@ -448,9 +444,10 @@ Before starting motor control, the operator GUI displays:
 
 ```text
 Before starting motorControl.py, confirm all of the following:
-1. Make sure the system is unobstructed.
-2. Restart the motor power supply.
-3. Restart the CAN bus USB connection.
+1: Make sure the system is unobstructed
+2: Make Sure E-stop button is released
+3: Restart the CAN bus USB connection
+4: Restart the motor power supply
 ```
 
 Confirm in the operator GUI after completing these checks.
@@ -556,8 +553,9 @@ Option 4 then starts the demo movement sequence immediately.
 Continuous capsule photo capture starts at this point, after the operator has
 confirmed the demo sequence. Clock calibration alone does not start capture.
 
-While motor position feedback indicates movement, the operator GUI displays
-an E-STOP button. It requests the motor controller's existing Quick Stop
+After the Robot safety checkpoint is confirmed, the operator GUI keeps the
+E-STOP button visible whether the motors are moving or stopped. It requests
+the motor controller's existing Quick Stop
 followed by Switch On Disabled command for every motor. If the GUI cannot
 confirm that the motors stopped, use the physical E-STOP. This software button
 is not a safety-rated replacement for the physical E-STOP.

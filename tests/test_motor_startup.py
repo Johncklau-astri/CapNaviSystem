@@ -13,9 +13,13 @@ def startup(monkeypatch):
     device = Mock()
     device.set_bitrate.return_value = True
     scan = Mock(return_value=(True, device))
-    premove = Mock()
+    call_order = []
+    premove = Mock(side_effect=lambda *args, **kwargs: call_order.append("vert"))
+    hori_premove = Mock(side_effect=lambda *args, **kwargs: call_order.append("hori"))
+    premove.call_order = call_order
     monkeypatch.setattr(motorControl, "scan_for_device", scan)
     monkeypatch.setattr(motorControl, "vertPreMove", premove)
+    monkeypatch.setattr(motorControl, "horiPreMove", hori_premove)
     monkeypatch.setattr(motorControl, "disable_stepper_28XTpdo", Mock())
     monkeypatch.setattr(motorControl, "tpdo_setup", Mock())
     monkeypatch.setattr(motorControl.threading, "Thread", Mock())
@@ -244,6 +248,67 @@ def test_horizontal_sync_monitor_stops_only_for_fresh_over_limit_feedback(
         emergency_stop.assert_not_called()
 
 
+def test_manual_mode_temporarily_raises_sync_checks_to_five_centimetres(monkeypatch):
+    stop_event = threading.Event()
+    emergency_stop = Mock()
+    motors = [
+        SimpleNamespace(
+            name="hori1",
+            current_position_real_unit=1.0,
+            last_update_time=99.9,
+        ),
+        SimpleNamespace(
+            name="hori2",
+            current_position_real_unit=6.0,
+            last_update_time=99.9,
+        ),
+        SimpleNamespace(
+            name="vert1",
+            current_position=4000,
+            current_position_real_unit=1.0,
+            last_update_time=99.9,
+        ),
+        SimpleNamespace(
+            name="vert2",
+            current_position=24000,
+            current_position_real_unit=6.0,
+            last_update_time=99.9,
+        ),
+    ]
+    monkeypatch.setattr(motorControl.time, "time", lambda: 100.0)
+    monkeypatch.setattr(motorControl.time, "sleep", lambda _interval: stop_event.set())
+    monkeypatch.setattr(motorControl, "emergency_stop_all", emergency_stop)
+
+    motorControl.relax_sync_checks_for_manual_mode()
+    try:
+        assert motorControl.active_horizontal_sync_tolerance_cm(0.5) == 5.0
+        assert motorControl.active_vertical_sync_tolerance_counts(1000) == 20000
+        motorControl.horizontal_sync_monitoring(Mock(), motors, stop_event=stop_event)
+        stop_event.clear()
+        motorControl.vert_sync_monitoring(
+            Mock(), motors, tolerance=1000, stop_event=stop_event
+        )
+        emergency_stop.assert_not_called()
+
+        motors[1].current_position_real_unit = 6.01
+        motors[3].current_position = 24001
+        stop_event.clear()
+        motorControl.horizontal_sync_monitoring(Mock(), motors, stop_event=stop_event)
+        emergency_stop.assert_called_once()
+        emergency_stop.reset_mock()
+        stop_event.clear()
+        motorControl.vert_sync_monitoring(
+            Mock(), motors, tolerance=1000, stop_event=stop_event
+        )
+        emergency_stop.assert_called_once()
+    finally:
+        motorControl.restore_sync_checks_after_manual_mode()
+
+    assert motorControl.manual_mode_sync_override_cm is None
+    assert motorControl.active_horizontal_sync_tolerance_cm(0.5) == 0.5
+    assert motorControl.active_vertical_sync_tolerance_counts(1000) == 1000
+
+
 def test_default_startup_scans_and_sends_operational_nmt(startup, monkeypatch):
     device, scan, premove = startup
     prompts = run_until_menu_exhausted(monkeypatch)
@@ -254,6 +319,8 @@ def test_default_startup_scans_and_sends_operational_nmt(startup, monkeypatch):
     device.send.assert_called_once()
     assert_operational_frame(device)
     premove.assert_called_once_with(device, motorControl.motors)
+    motorControl.horiPreMove.assert_called_once_with(device, motorControl.motors)
+    assert premove.call_order == ["vert", "hori"]
     assert len(prompts) == 1 and "Choose an option" in prompts[0]
     horizontal_monitors = [
         call
@@ -280,6 +347,38 @@ def test_failed_connection_waits_for_manual_retry(startup, monkeypatch, failure)
     device.send.assert_called_once()
     assert_operational_frame(device)
     premove.assert_called_once()
+    assert premove.call_order == ["vert", "hori"]
+
+
+def test_hori_premove_jogs_both_horizontal_motors(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        motorControl,
+        "setUpHoriMotorMove",
+        lambda *args: calls.append(("setup", args)),
+    )
+    monkeypatch.setattr(
+        motorControl,
+        "launchMoveCommand",
+        lambda *args: calls.append(("launch", args)),
+    )
+    monkeypatch.setattr(motorControl.time, "sleep", Mock())
+    device = Mock()
+    motors = [Mock()]
+
+    motorControl.horiPreMove(device, motors)
+
+    assert calls == [
+        ("setup", (device, motorControl.hori2, 0.05, 50, 100, 100)),
+        ("launch", (device, motors)),
+        ("setup", (device, motorControl.hori2, -0.05, 50, 100, 100)),
+        ("launch", (device, motors)),
+        ("setup", (device, motorControl.hori1, 0.05, 50, 100, 100)),
+        ("launch", (device, motors)),
+        ("setup", (device, motorControl.hori1, -0.05, 50, 100, 100)),
+        ("launch", (device, motors)),
+    ]
+    assert motorControl.time.sleep.call_count == 3
 
 
 def test_manual_nmt_still_requires_power_confirmation(startup, monkeypatch):
@@ -289,6 +388,8 @@ def test_manual_nmt_still_requires_power_confirmation(startup, monkeypatch):
     assert any("restart the motor power" in prompt for prompt in prompts)
     device.send.assert_called_once()
     premove.assert_called_once()
+    motorControl.horiPreMove.assert_called_once_with(device, motorControl.motors)
+    assert premove.call_order == ["vert", "hori"]
 
 
 def test_auto_nmt_flag_still_prompts_for_zeroing(startup, monkeypatch):

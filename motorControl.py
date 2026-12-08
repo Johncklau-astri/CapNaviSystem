@@ -42,7 +42,46 @@ operator_estop_feedback_complete = threading.Event()
 MOTOR_FEEDBACK_MAX_AGE_SECONDS = 0.5
 MOTOR_STOP_STABILITY_SECONDS = 0.25
 MOTOR_ESTOP_FEEDBACK_TIMEOUT_SECONDS = 3.0
-HORIZONTAL_SYNC_TOLERANCE_CM = 0.5
+HORIZONTAL_SYNC_TOLERANCE_CM = 1.0
+VERTICAL_SYNC_COUNTS_PER_CM = 4000
+MANUAL_MODE_SYNC_TOLERANCE_CM = 5.0
+manual_mode_sync_override_cm = None
+manual_mode_sync_lock = threading.Lock()
+
+
+def active_vertical_sync_tolerance_counts(default_counts):
+    """Return the live vertical sync limit, widened during manual mode."""
+    with manual_mode_sync_lock:
+        if manual_mode_sync_override_cm is None:
+            return default_counts
+        return int(round(manual_mode_sync_override_cm * VERTICAL_SYNC_COUNTS_PER_CM))
+
+
+def active_horizontal_sync_tolerance_cm(default_cm):
+    """Return the live horizontal sync limit, widened during manual mode."""
+    with manual_mode_sync_lock:
+        if manual_mode_sync_override_cm is None:
+            return default_cm
+        return manual_mode_sync_override_cm
+
+
+def relax_sync_checks_for_manual_mode():
+    """Temporarily allow 5 cm of vertical and horizontal drift in manual mode."""
+    global manual_mode_sync_override_cm
+    with manual_mode_sync_lock:
+        manual_mode_sync_override_cm = MANUAL_MODE_SYNC_TOLERANCE_CM
+    print(
+        "Manual mode: vertical and horizontal sync checks temporarily "
+        f"raised to {MANUAL_MODE_SYNC_TOLERANCE_CM:.2f} cm."
+    )
+
+
+def restore_sync_checks_after_manual_mode():
+    """Restore the sync limits that were active before manual mode."""
+    global manual_mode_sync_override_cm
+    with manual_mode_sync_lock:
+        manual_mode_sync_override_cm = None
+    print("Manual mode ended: vertical and horizontal sync checks restored.")
 
 
 def confirm_demo_step(args, title, prompt, image_id):
@@ -542,7 +581,7 @@ hori_start_offset = 10
 layer_z_sep = -2
 
 rev_vert_start_offset = 15
-rev_hori_start_offset = 11
+rev_hori_start_offset = 10
 rev_movement_sequence = [
 [       0,         rev_vert_start_offset,     rev_hori_start_offset,   0                ],   # 0
 ##First Revolution
@@ -835,7 +874,8 @@ def vert_sync_monitoring(dev, motors_list, tolerance=2000, interval=0.05, stop_e
                 time_diff2 = abs(time.time() - v2.last_update_time)
                 if time_diff < 0.5 and time_diff2 < 0.5:  # Recent updates
                     diff = abs(v1.current_position - v2.current_position)
-                    if diff > tolerance and v1.current_position != 0 and v2.current_position != 0:  # Avoid false trigger at zeroing
+                    active_tolerance = active_vertical_sync_tolerance_counts(tolerance)
+                    if diff > active_tolerance and v1.current_position != 0 and v2.current_position != 0:  # Avoid false trigger at zeroing
                         print(f"\n[!!!] VERTICAL SYNC ERROR: V1={v1.current_position}, V2={v2.current_position}, Diff={diff}")
                         emergency_stop_all(dev, motors_list)
                         break
@@ -880,7 +920,8 @@ def horizontal_sync_monitoring(
                 hori1.current_position_real_unit
                 - hori2.current_position_real_unit
             )
-            if diff_cm > tolerance_cm:
+            active_tolerance_cm = active_horizontal_sync_tolerance_cm(tolerance_cm)
+            if diff_cm > active_tolerance_cm:
                 print(
                     "\n[!!!] HORIZONTAL SYNC ERROR: "
                     f"H1={hori1.current_position_real_unit:.3f} cm, "
@@ -969,6 +1010,19 @@ def vertPreMove(dev, motors):
     launchMoveCommand(dev, motors)
     time.sleep(0.2)  # Wait for the move to complete
     setUpVertMotorMove(dev, vert1, -0.05, 50, 100, 100)
+    launchMoveCommand(dev, motors)
+
+def horiPreMove(dev, motors):
+    setUpHoriMotorMove(dev, hori2, 0.05, 50, 100, 100)
+    launchMoveCommand(dev, motors)
+    time.sleep(0.2)  # Wait for the move to complete
+    setUpHoriMotorMove(dev, hori2, -0.05, 50, 100, 100)
+    launchMoveCommand(dev, motors)
+    time.sleep(0.2)  # Wait for the move to complete
+    setUpHoriMotorMove(dev, hori1, 0.05, 50, 100, 100)
+    launchMoveCommand(dev, motors)
+    time.sleep(0.2)  # Wait for the move to complete
+    setUpHoriMotorMove(dev, hori1, -0.05, 50, 100, 100)
     launchMoveCommand(dev, motors)
 
 def automated_movement(dev,motors): 
@@ -2288,6 +2342,7 @@ def main():
                         continue
                 dev.send(nmtAll2Op_frame)
                 vertPreMove(dev, motors)
+                horiPreMove(dev, motors)
                 if automatic_zeroing_confirmation_pending:
                     confirmation = confirm_demo_step(
                         args,
@@ -2384,8 +2439,8 @@ def main():
                 relRotaryAcc = 180
                 relVertSpeed = 10
                 relVertAcc = 100
-                relHoriSpeed = 20
-                relHoriAcc = 100
+                relHoriSpeed = 10
+                relHoriAcc = 70
                 relPitchSpeed = 20
                 relPitchAcc = 30
 
@@ -2539,257 +2594,262 @@ def main():
                 if dev is None:
                     print("Please scan for a device first (Option 1).")
                     continue
+                relax_sync_checks_for_manual_mode()
+                try:
 
-                global rotaryDisplacement, vertDisplacement, horiDisplacement, pitchAngle, rollAngle , yawAngle
-                # Predefined travel amounts
-                rotary_travel = 90.0    # degrees (positive/negative)
-                vert_travel = 5      # cm (positive/negative, for vert1 and vert2)
-                hori_travel = 3      # cm (positive/negative, for hori1 and hori2)
-                pitch_travel = 10.0     # degrees (positive/negative)
+                    global rotaryDisplacement, vertDisplacement, horiDisplacement, pitchAngle, rollAngle , yawAngle
+                    # Predefined travel amounts
+                    rotary_travel = 90.0    # degrees (positive/negative)
+                    vert_travel = 5      # cm (positive/negative, for vert1 and vert2)
+                    hori_travel = 3      # cm (positive/negative, for hori1 and hori2)
+                    pitch_travel = 10.0     # degrees (positive/negative)
 
-                vert_travel_fine = 0.05  # cm for fine control
-                pitch_travel_fine = 0.2  # degrees for fine control
-                hori_travel_fine = 0.5  # cm for fine control
-                rotary_travel_fine = 0.2    # degrees for fine control
+                    vert_travel_fine = 0.05  # cm for fine control
+                    pitch_travel_fine = 0.2  # degrees for fine control
+                    hori_travel_fine = 0.5  # cm for fine control
+                    rotary_travel_fine = 0.2    # degrees for fine control
 
-                vert_travel_super_fine = 0.1  # cm for super fine control
+                    vert_travel_super_fine = 0.1  # cm for super fine control
 
-                # Fixed speed, acceleration, deceleration
-                speed = 50  # RPM or steps/s (adjust as needed)
-                acc = 100   # RPM/s or steps/s²
-                dec = 100   # RPM/s or steps/s²
+                    # Fixed speed, acceleration, deceleration
+                    speed = 50  # RPM or steps/s (adjust as needed)
+                    acc = 100   # RPM/s or steps/s²
+                    dec = 100   # RPM/s or steps/s²
 
-                motors_init_brakeRelease(dev, motors)
+                    motors_init_brakeRelease(dev, motors)
 
-                print("\nEntering Manual Mode. Select a motor or pais1r to control with keypresses.")
-                print("Available options:")
-                print("  1: Rotary (h: CW, j: CCW)")
-                print("  2: Vert1+Vert2 (h: UP, j: DOWN)")
-                print("  3: Hori1+Hori2 (h: UP, j: DOWN)")
-                print("  4: Pitch (h: +5°, j: -5°)")
-                print("  5: Vert1 (h: UP, j: DOWN)")
-                print("  6: Vert2 (h: UP, j: DOWN)")
-                print("  7: Hori1 (h: UP, j: DOWN)")
-                print("  8: Hori2 (h: UP, j: DOWN)")
-                print("Press 'q' to exit manual mode.")
+                    print("\nEntering Manual Mode. Select a motor or pais1r to control with keypresses.")
+                    print("Available options:")
+                    print("  1: Rotary (h: CW, j: CCW)")
+                    print("  2: Vert1+Vert2 (h: UP, j: DOWN)")
+                    print("  3: Hori1+Hori2 (h: UP, j: DOWN)")
+                    print("  4: Pitch (h: +5°, j: -5°)")
+                    print("  5: Vert1 (h: UP, j: DOWN)")
+                    print("  6: Vert2 (h: UP, j: DOWN)")
+                    print("  7: Hori1 (h: UP, j: DOWN)")
+                    print("  8: Hori2 (h: UP, j: DOWN)")
+                    print("Press 'q' to exit manual mode.")
 
-                selected_option = None
+                    selected_option = None
 
-                while True:
-                    # Prompt for motor selection if none is selected
-                    if selected_option is None:
-                        motor_input = input("Select motor option (1-8) or 'q' to quit: ").strip().lower()
-                        if motor_input == 'q':
-                            print("Exiting manual mode.")
-                            break
-                        try:
-                            selected_option = int(motor_input)
-                            if selected_option not in range(1, 9):  # Updated to 1-8
-                                print("Invalid option. Choose 1-8.")
-                                selected_option = None
+                    while True:
+                        # Prompt for motor selection if none is selected
+                        if selected_option is None:
+                            motor_input = input("Select motor option (1-8) or 'q' to quit: ").strip().lower()
+                            if motor_input == 'q':
+                                print("Exiting manual mode.")
+                                break
+                            try:
+                                selected_option = int(motor_input)
+                                if selected_option not in range(1, 9):  # Updated to 1-8
+                                    print("Invalid option. Choose 1-8.")
+                                    selected_option = None
+                                    continue
+                                motor_names = {
+                                    1: "Rotary",
+                                    2: "Vert1+Vert2",
+                                    3: "Hori1+Hori2",
+                                    4: "Pitch",
+                                    5: "Vert1",
+                                    6: "Vert2",
+                                    7: "Hori1",
+                                    8: "Hori2"
+                                }
+                                print(f"Selected {motor_names[selected_option]}. Use 'h' to move positive, 'j' to move negative, 's' to select another motor.")
+                            except ValueError:
+                                print("Invalid input. Enter 1-8 or 'q'.")
                                 continue
-                            motor_names = {
-                                1: "Rotary",
-                                2: "Vert1+Vert2",
-                                3: "Hori1+Hori2",
-                                4: "Pitch",
-                                5: "Vert1",
-                                6: "Vert2",
-                                7: "Hori1",
-                                8: "Hori2"
-                            }
-                            print(f"Selected {motor_names[selected_option]}. Use 'h' to move positive, 'j' to move negative, 's' to select another motor.")
-                        except ValueError:
-                            print("Invalid input. Enter 1-8 or 'q'.")
-                            continue
 
-                    # Check for keypress to move the selected motor
-                    if msvcrt.kbhit():
-                        key = msvcrt.getch().decode('utf-8').lower()
+                        # Check for keypress to move the selected motor
+                        if msvcrt.kbhit():
+                            key = msvcrt.getch().decode('utf-8').lower()
 
                     
 
-                        if key == 'q':
-                            print("Exiting manual mode.")
-                            break
-                        elif key == 's':  # 's' to reselect motor
-                            selected_option = None
-                            print("Available options:")
-                            print("  1: Rotary (h: CW, j: CCW)")
-                            print("  2: Vert1+Vert2 (h: UP, j: DOWN)")
-                            print("  3: Hori1+Hori2 (h: UP, j: DOWN)")
-                            print("  4: Pitch (h: +5°, j: -5°)")
-                            print("  5: Vert1 (h: UP, j: DOWN)")
-                            print("  6: Vert2 (h: UP, j: DOWN)")
-                            print("  7: Hori1 (h: UP, j: DOWN)")
-                            print("  8: Hori2 (h: UP, j: DOWN)")
-                            print("Press 'q' to exit manual mode.")                        
-                            print("Returning to motor selection.")
-                            continue
+                            if key == 'q':
+                                print("Exiting manual mode.")
+                                break
+                            elif key == 's':  # 's' to reselect motor
+                                selected_option = None
+                                print("Available options:")
+                                print("  1: Rotary (h: CW, j: CCW)")
+                                print("  2: Vert1+Vert2 (h: UP, j: DOWN)")
+                                print("  3: Hori1+Hori2 (h: UP, j: DOWN)")
+                                print("  4: Pitch (h: +5°, j: -5°)")
+                                print("  5: Vert1 (h: UP, j: DOWN)")
+                                print("  6: Vert2 (h: UP, j: DOWN)")
+                                print("  7: Hori1 (h: UP, j: DOWN)")
+                                print("  8: Hori2 (h: UP, j: DOWN)")
+                                print("Press 'q' to exit manual mode.")                        
+                                print("Returning to motor selection.")
+                                continue
 
-                        try:
-                            # Rotary (Option 1)
-                            if selected_option == 1 and key in ('h', 'j'):
-                                travel = -rotary_travel if key == 'h' else rotary_travel
-                                setUpRotaryMotorMove(dev, rotary, travel, 200, 280, 280) 
-                                launchMoveCommand(dev, motors)
+                            try:
+                                # Rotary (Option 1)
+                                if selected_option == 1 and key in ('h', 'j'):
+                                    travel = -rotary_travel if key == 'h' else rotary_travel
+                                    setUpRotaryMotorMove(dev, rotary, travel, 200, 280, 280) 
+                                    launchMoveCommand(dev, motors)
 
-                                rotaryDisplacement = rotaryDisplacement + rotary_travel if key == 'h' else rotaryDisplacement - rotary_travel
-                                yawAngle = yawAngle + rotary_travel if key == 'h' else yawAngle - rotary_travel 
+                                    rotaryDisplacement = rotaryDisplacement + rotary_travel if key == 'h' else rotaryDisplacement - rotary_travel
+                                    yawAngle = yawAngle + rotary_travel if key == 'h' else yawAngle - rotary_travel 
 
-                                print(f"Current Rotary Displacement: {rotaryDisplacement} degrees")
-                            elif selected_option == 1 and key in ('n', 'm'):
-                                travel = -rotary_travel_fine if key == 'n' else rotary_travel_fine
-                                setUpRotaryMotorMove(dev, rotary, travel, 350, 280, 280) 
-                                launchMoveCommand(dev, motors)
+                                    print(f"Current Rotary Displacement: {rotaryDisplacement} degrees")
+                                elif selected_option == 1 and key in ('n', 'm'):
+                                    travel = -rotary_travel_fine if key == 'n' else rotary_travel_fine
+                                    setUpRotaryMotorMove(dev, rotary, travel, 350, 280, 280) 
+                                    launchMoveCommand(dev, motors)
 
-                                rotaryDisplacement = rotaryDisplacement + rotary_travel_fine if key == 'n' else rotaryDisplacement - rotary_travel_fine
-                                yawAngle = yawAngle + rotary_travel_fine if key == 'n' else yawAngle - rotary_travel_fine 
+                                    rotaryDisplacement = rotaryDisplacement + rotary_travel_fine if key == 'n' else rotaryDisplacement - rotary_travel_fine
+                                    yawAngle = yawAngle + rotary_travel_fine if key == 'n' else yawAngle - rotary_travel_fine 
 
-                                print(f"Current Rotary Displacement: {rotaryDisplacement} degrees (fine control)")
+                                    print(f"Current Rotary Displacement: {rotaryDisplacement} degrees (fine control)")
 
-                            # Vert1 and Vert2 in unison (Option 2)
-                            elif selected_option == 2 and key in ('h', 'j'):
-                                travel = vert_travel if key == 'h' else -vert_travel
-                                setUpVertMotorMove(dev, vert1, travel, speed, acc, dec)
-                                setUpVertMotorMove(dev, vert2, travel, speed, acc, dec)
-                                launchMoveCommand(dev, motors)
+                                # Vert1 and Vert2 in unison (Option 2)
+                                elif selected_option == 2 and key in ('h', 'j'):
+                                    travel = vert_travel if key == 'h' else -vert_travel
+                                    setUpVertMotorMove(dev, vert1, travel, speed, acc, dec)
+                                    setUpVertMotorMove(dev, vert2, travel, speed, acc, dec)
+                                    launchMoveCommand(dev, motors)
 
-                                vertDisplacement = vertDisplacement + vert_travel if key == 'h' else vertDisplacement - vert_travel
-                                print(f"Vert1 and Vert2 moved by {'+' if travel > 0 else ''}{travel} cm")
-                                print(f"Current Vert Displacement: {vertDisplacement} cm")
+                                    vertDisplacement = vertDisplacement + vert_travel if key == 'h' else vertDisplacement - vert_travel
+                                    print(f"Vert1 and Vert2 moved by {'+' if travel > 0 else ''}{travel} cm")
+                                    print(f"Current Vert Displacement: {vertDisplacement} cm")
 
-                            # Verti1 and Vert2 in unison fine control with "n,m" keys
-                            elif selected_option == 2 and key in ('n', 'm'):
-                                travel = vert_travel_fine if key == 'n' else -vert_travel_fine
-                                setUpVertMotorMove(dev, vert1, travel, speed, acc, dec)
-                                setUpVertMotorMove(dev, vert2, travel, speed, acc, dec)
-                                launchMoveCommand(dev, motors)
+                                # Verti1 and Vert2 in unison fine control with "n,m" keys
+                                elif selected_option == 2 and key in ('n', 'm'):
+                                    travel = vert_travel_fine if key == 'n' else -vert_travel_fine
+                                    setUpVertMotorMove(dev, vert1, travel, speed, acc, dec)
+                                    setUpVertMotorMove(dev, vert2, travel, speed, acc, dec)
+                                    launchMoveCommand(dev, motors)
 
-                                vertDisplacement = vertDisplacement + vert_travel_fine if key == 'n' else vertDisplacement - vert_travel_fine
-                                print(f"Vert1 and Vert2 moved by {'+' if travel > 0 else ''}{travel} cm (fine control)")
-                                print(f"Current Vert Displacement: {vertDisplacement} cm")
+                                    vertDisplacement = vertDisplacement + vert_travel_fine if key == 'n' else vertDisplacement - vert_travel_fine
+                                    print(f"Vert1 and Vert2 moved by {'+' if travel > 0 else ''}{travel} cm (fine control)")
+                                    print(f"Current Vert Displacement: {vertDisplacement} cm")
 
 
-                            # Hori1 and Hori2 in unison (Option 3)
-                            elif selected_option == 3 and key in ('h', 'j'):
-                                travel = hori_travel if key == 'h' else -hori_travel
-                                setUpHoriMotorMove(dev, hori1, travel, speed, acc, dec)
-                                setUpHoriMotorMove(dev, hori2, travel, speed, acc, dec)
-                                launchMoveCommand(dev, motors)
-                                horiDisplacement = horiDisplacement + hori_travel if key == 'h' else horiDisplacement - hori_travel
-                                print(f"Current Hori Displacement: {horiDisplacement} cm")
-                                print(f"Hori1 and Hori2 moved by {'+' if travel > 0 else ''}{travel} cm")
-                            # Hori1 and Hori2 in unison fine control with "n,m" keys
-                            elif selected_option == 3 and key in ('n', 'm'):
-                                travel = hori_travel_fine if key == 'n' else -hori_travel_fine
-                                setUpHoriMotorMove(dev, hori1, travel, speed, acc, dec)
-                                setUpHoriMotorMove(dev, hori2, travel, speed, acc, dec)
-                                launchMoveCommand(dev, motors)
-                                horiDisplacement = horiDisplacement + hori_travel_fine if key == 'n' else horiDisplacement - hori_travel_fine
-                                print(f"Current Hori Displacement: {horiDisplacement} cm (fine control)")
-                                print(f"Hori1 and Hori2 moved by {'+' if travel > 0 else ''}{travel} cm (fine control)")
+                                # Hori1 and Hori2 in unison (Option 3)
+                                elif selected_option == 3 and key in ('h', 'j'):
+                                    travel = hori_travel if key == 'h' else -hori_travel
+                                    setUpHoriMotorMove(dev, hori1, travel, speed, acc, dec)
+                                    setUpHoriMotorMove(dev, hori2, travel, speed, acc, dec)
+                                    launchMoveCommand(dev, motors)
+                                    horiDisplacement = horiDisplacement + hori_travel if key == 'h' else horiDisplacement - hori_travel
+                                    print(f"Current Hori Displacement: {horiDisplacement} cm")
+                                    print(f"Hori1 and Hori2 moved by {'+' if travel > 0 else ''}{travel} cm")
+                                # Hori1 and Hori2 in unison fine control with "n,m" keys
+                                elif selected_option == 3 and key in ('n', 'm'):
+                                    travel = hori_travel_fine if key == 'n' else -hori_travel_fine
+                                    setUpHoriMotorMove(dev, hori1, travel, speed, acc, dec)
+                                    setUpHoriMotorMove(dev, hori2, travel, speed, acc, dec)
+                                    launchMoveCommand(dev, motors)
+                                    horiDisplacement = horiDisplacement + hori_travel_fine if key == 'n' else horiDisplacement - hori_travel_fine
+                                    print(f"Current Hori Displacement: {horiDisplacement} cm (fine control)")
+                                    print(f"Hori1 and Hori2 moved by {'+' if travel > 0 else ''}{travel} cm (fine control)")
 
-                            # Pitch (Option 4)
-                            elif selected_option == 4 and key in ('h', 'j'):
-                                travel = pitch_travel if key == 'h' else -pitch_travel
-                                setUpPitchMotorMove(dev, pitch, travel, 30, 40, 40)
-                                launchMoveCommand(dev, motors)
-                                pitchAngle = pitchAngle + pitch_travel if key == 'h' else pitchAngle - pitch_travel
+                                # Pitch (Option 4)
+                                elif selected_option == 4 and key in ('h', 'j'):
+                                    travel = pitch_travel if key == 'h' else -pitch_travel
+                                    setUpPitchMotorMove(dev, pitch, travel, 30, 40, 40)
+                                    launchMoveCommand(dev, motors)
+                                    pitchAngle = pitchAngle + pitch_travel if key == 'h' else pitchAngle - pitch_travel
 
-                                print(f"Pitch moved by {'+' if travel > 0 else ''}{travel} degrees")
-                                print(f"Current Pitch Angle: {pitchAngle} degrees")
-                            # Pitch fine control with "n,m" keys
-                            elif selected_option == 4 and key in ('n', 'm'):
-                                travel = pitch_travel_fine if key == 'n' else -pitch_travel_fine
-                                setUpPitchMotorMove(dev, pitch, travel, 30, acc, dec)
-                                launchMoveCommand(dev, motors)
-                                pitchAngle = pitchAngle + pitch_travel_fine if key == 'n' else pitchAngle - pitch_travel_fine
+                                    print(f"Pitch moved by {'+' if travel > 0 else ''}{travel} degrees")
+                                    print(f"Current Pitch Angle: {pitchAngle} degrees")
+                                # Pitch fine control with "n,m" keys
+                                elif selected_option == 4 and key in ('n', 'm'):
+                                    travel = pitch_travel_fine if key == 'n' else -pitch_travel_fine
+                                    setUpPitchMotorMove(dev, pitch, travel, 30, acc, dec)
+                                    launchMoveCommand(dev, motors)
+                                    pitchAngle = pitchAngle + pitch_travel_fine if key == 'n' else pitchAngle - pitch_travel_fine
 
-                                print(f"Pitch moved by {'+' if travel > 0 else ''}{travel} degrees (fine control)")
-                                print(f"Current Pitch Angle: {pitchAngle} degrees")
+                                    print(f"Pitch moved by {'+' if travel > 0 else ''}{travel} degrees (fine control)")
+                                    print(f"Current Pitch Angle: {pitchAngle} degrees")
 
-                            # Vert1 individually (Option 5)
-                            elif selected_option == 5 and key in ('h', 'j'):
-                                travel = vert_travel_super_fine if key == 'h' else -vert_travel_super_fine
-                                setUpVertMotorMove(dev, vert1, travel, speed, acc, dec)
-                                launchMoveCommand(dev, motors)
-                                print(f"Vert1 moved by {'+' if travel > 0 else ''}{travel} cm")
+                                # Vert1 individually (Option 5)
+                                elif selected_option == 5 and key in ('h', 'j'):
+                                    travel = vert_travel_super_fine if key == 'h' else -vert_travel_super_fine
+                                    setUpVertMotorMove(dev, vert1, travel, speed, acc, dec)
+                                    launchMoveCommand(dev, motors)
+                                    print(f"Vert1 moved by {'+' if travel > 0 else ''}{travel} cm")
 
-                            # Vert2 individually (Option 6)
-                            elif selected_option == 6 and key in ('h', 'j'):
-                                travel = vert_travel_super_fine if key == 'h' else -vert_travel_super_fine
-                                setUpVertMotorMove(dev, vert2, travel, speed, acc, dec)
-                                launchMoveCommand(dev, motors)
-                                print(f"Vert2 moved by {'+' if travel > 0 else ''}{travel} cm")
+                                # Vert2 individually (Option 6)
+                                elif selected_option == 6 and key in ('h', 'j'):
+                                    travel = vert_travel_super_fine if key == 'h' else -vert_travel_super_fine
+                                    setUpVertMotorMove(dev, vert2, travel, speed, acc, dec)
+                                    launchMoveCommand(dev, motors)
+                                    print(f"Vert2 moved by {'+' if travel > 0 else ''}{travel} cm")
 
-                            # Hori1 individually (Option 7)
-                            elif selected_option == 7 and key in ('h', 'j'):
-                                travel = vert_travel_super_fine if key == 'h' else -vert_travel_super_fine
-                                setUpHoriMotorMove(dev, hori1, travel, speed, acc, dec)
-                                launchMoveCommand(dev, motors)
-                                print(f"Hori1 moved by {'+' if travel > 0 else ''}{travel} cm")
+                                # Hori1 individually (Option 7)
+                                elif selected_option == 7 and key in ('h', 'j'):
+                                    travel = vert_travel_super_fine if key == 'h' else -vert_travel_super_fine
+                                    setUpHoriMotorMove(dev, hori1, travel, speed, acc, dec)
+                                    launchMoveCommand(dev, motors)
+                                    print(f"Hori1 moved by {'+' if travel > 0 else ''}{travel} cm")
 
-                            # Hori2 individually (Option 8)
-                            elif selected_option == 8 and key in ('h', 'j'):
-                                travel = vert_travel_super_fine if key == 'h' else -vert_travel_super_fine
-                                setUpHoriMotorMove(dev, hori2, travel, speed, acc, dec)
-                                launchMoveCommand(dev, motors)
-                                print(f"Hori2 moved by {'+' if travel > 0 else ''}{travel} cm")
+                                # Hori2 individually (Option 8)
+                                elif selected_option == 8 and key in ('h', 'j'):
+                                    travel = vert_travel_super_fine if key == 'h' else -vert_travel_super_fine
+                                    setUpHoriMotorMove(dev, hori2, travel, speed, acc, dec)
+                                    launchMoveCommand(dev, motors)
+                                    print(f"Hori2 moved by {'+' if travel > 0 else ''}{travel} cm")
 
 
                             
                             
-                            print("Rotary Displacement:", rotaryDisplacement)
-                            print("Vert Displacement:", vertDisplacement)
-                            print("Hori Displacement:", horiDisplacement)
-                            print("Pitch Angle:", pitchAngle)
-                            print("Yaw Angle:", yawAngle)
+                                print("Rotary Displacement:", rotaryDisplacement)
+                                print("Vert Displacement:", vertDisplacement)
+                                print("Hori Displacement:", horiDisplacement)
+                                print("Pitch Angle:", pitchAngle)
+                                print("Yaw Angle:", yawAngle)
 
-                            worldX = topsheetToCircleCenter + (maxHoriToCircleCenter - horiDisplacement)*np.cos(np.deg2rad(rotaryDisplacement))
-                            worldY = topsheetHalfWidth + (maxHoriToCircleCenter - horiDisplacement)*np.sin(np.deg2rad(rotaryDisplacement))
-                            worldZ = vertDisplacement + magnetMinHeight
+                                worldX = topsheetToCircleCenter + (maxHoriToCircleCenter - horiDisplacement)*np.cos(np.deg2rad(rotaryDisplacement))
+                                worldY = topsheetHalfWidth + (maxHoriToCircleCenter - horiDisplacement)*np.sin(np.deg2rad(rotaryDisplacement))
+                                worldZ = vertDisplacement + magnetMinHeight
 
-                            print("\n\n")
+                                print("\n\n")
                             
 
-                            print(f"World X Position: {worldX} cm")    
-                            print(f"World Y Position: {worldY} cm")
-                            print(f"World Z Position: {worldZ} cm")
+                                print(f"World X Position: {worldX} cm")    
+                                print(f"World Y Position: {worldY} cm")
+                                print(f"World Z Position: {worldZ} cm")
 
-                            print("Roll angle:", rollAngle)
-                            print("Pitch angle:", pitchAngle)
-                            print("Yaw angle:", yawAngle)
+                                print("Roll angle:", rollAngle)
+                                print("Pitch angle:", pitchAngle)
+                                print("Yaw angle:", yawAngle)
 
-                            quaternion = euler_to_quaternion(rollAngle, pitchAngle, yawAngle, degrees=True)
-                            print(f"Quaternion [w, x, y, z]: {quaternion}")
-                            print("\n\n")
+                                quaternion = euler_to_quaternion(rollAngle, pitchAngle, yawAngle, degrees=True)
+                                print(f"Quaternion [w, x, y, z]: {quaternion}")
+                                print("\n\n")
                             
-                            # Prepare data to send
-                            data_to_send = {
-                                "x": float(worldX),  # Convert to float for JSON serialization
-                                "y": float(worldY),
-                                "z": float(worldZ),
-                                "qw": float(quaternion[0]),
-                                "qx": float(quaternion[1]),
-                                "qy": float(quaternion[2]),
-                                "qz": float(quaternion[3]),
-                                "record_data":False
-                            }
+                                # Prepare data to send
+                                data_to_send = {
+                                    "x": float(worldX),  # Convert to float for JSON serialization
+                                    "y": float(worldY),
+                                    "z": float(worldZ),
+                                    "qw": float(quaternion[0]),
+                                    "qx": float(quaternion[1]),
+                                    "qy": float(quaternion[2]),
+                                    "qz": float(quaternion[3]),
+                                    "record_data":False
+                                }
 
-                            # Send data to arduino_magnetic_reader.py
-                            if send_data_to_arduino(data_dict=data_to_send):
-                                print("Sent data to Arduino reader:", data_to_send)
-                            else:
-                                print("Failed to send data to Arduino reader.")
+                                # Send data to arduino_magnetic_reader.py
+                                if send_data_to_arduino(data_dict=data_to_send):
+                                    print("Sent data to Arduino reader:", data_to_send)
+                                else:
+                                    print("Failed to send data to Arduino reader.")
 
 
 
-                        except Exception as e:
-                            print(f"Error during manual move: {e}")
+                            except Exception as e:
+                                print(f"Error during manual move: {e}")
 
-                    time.sleep(0.01)  # Small delay to prevent CPU hogging
+                        time.sleep(0.01)  # Small delay to prevent CPU hogging
 
+
+                finally:
+                    restore_sync_checks_after_manual_mode()
 
             elif user_input == "7":
                 if dev is None:

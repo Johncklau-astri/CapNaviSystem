@@ -49,9 +49,8 @@ PREPARATION_STEPS = [
         "Coil is set to 10Hz AC Sine wave with current of 12A reading\n"
         "REMEMBER:\n"
         "1: Make sure before turning on, gain is set to MINIMUM\n"
-        "2:Slowly increase the current to 12A, or it will burn the driver\n"
-        "3: slowly decrease to zero for shutting off\n\n"
-        'Refer to manuel "How to turn on coil"',
+        "2: Wait for 2mins to warm up\n"
+        "3: :Slowly increase the current to 12A, or it will burn the driver",
         "coil_safety",
     ),
     (
@@ -74,7 +73,6 @@ class StartupGui:
         self.bridge_queue: queue.Queue[tuple[str, object]] = queue.Queue()
         self.pending_request: dict[str, object] | None = None
         self.current_photo = None
-        self.motor_moving = False
         self.motor_stopped_confirmed = False
         self.last_motor_state_observed_at = 0.0
         self.motor_stop_confirmation_requested_at = 0.0
@@ -340,6 +338,13 @@ class StartupGui:
             self.confirmation_requires_stopped_motors = False
             self.confirm_button.configure(state="disabled")
             self.cancel_button.configure(state="disabled")
+            if image_id == "robot_safety":
+                self.estop_button.pack(
+                    fill="x",
+                    padx=28,
+                    pady=(4, 10),
+                    before=self.image_label,
+                )
             if image_id == "motor_demo_start":
                 self.progress.configure(text="Demo authorized")
                 self.step_title.configure(text="Demo sequence starting")
@@ -521,9 +526,11 @@ class StartupGui:
 
         if not moving:
             was_estop_pending = self.estop_pending
-            self.motor_moving = False
             self.estop_pending = False
-            self.estop_button.pack_forget()
+            self.estop_button.configure(
+                text="E-STOP\nQUICK STOP + DISABLE MOTORS",
+                state="normal",
+            )
             if was_estop_pending:
                 if self.motor_stopped_confirmed:
                     self.status.configure(
@@ -545,7 +552,6 @@ class StartupGui:
                 )
             return
 
-        self.motor_moving = True
         if bool(motor_state.get("stop_pending")):
             self.estop_pending = True
             self.estop_button.configure(
@@ -571,14 +577,6 @@ class StartupGui:
             )
             self.status.configure(text="Motors moving.")
 
-        if not self.estop_button.winfo_manager():
-            self.estop_button.pack(
-                fill="x",
-                padx=28,
-                pady=(4, 10),
-                before=self.image_label,
-            )
-
     def update_confirmation_availability(self) -> None:
         if self.pending_request is None:
             return
@@ -599,7 +597,7 @@ class StartupGui:
             )
 
     def send_estop(self) -> None:
-        if not self.motor_moving or self.estop_pending:
+        if self.estop_pending:
             return
         self.estop_pending = True
         self.estop_button.configure(
